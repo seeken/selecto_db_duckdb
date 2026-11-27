@@ -24,7 +24,7 @@ Pass the adapter explicitly when configuring Selecto:
 
 ```elixir
 selecto =
-  Selecto.configure(domain, [database: ":memory:"],
+  Selecto.configure!(domain, [database: ":memory:"],
     adapter: SelectoDBDuckDB.Adapter
   )
 ```
@@ -35,7 +35,7 @@ You can also connect manually and pass the live connection:
 {:ok, conn} = SelectoDBDuckDB.Adapter.connect(database: ":memory:")
 
 selecto =
-  Selecto.configure(domain, conn,
+  Selecto.configure!(domain, conn,
     adapter: SelectoDBDuckDB.Adapter
   )
 ```

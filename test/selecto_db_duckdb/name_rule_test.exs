@@ -48,7 +48,9 @@ defmodule SelectoDBDuckDB.NameRuleTest do
 
   defp p(ctx), do: dom(ctx.t.p, @pf)
   defp r(ctx), do: dom(ctx.t.r, @rf)
-  defp q(ctx, domain), do: Selecto.configure(domain, ctx.conn, adapter: @adapter, validate: false)
+
+  defp q(ctx, domain),
+    do: Selecto.configure!(domain, ctx.conn, adapter: @adapter, validate: false)
 
   defp outcome(query) do
     case Selecto.execute(query) do

@@ -60,7 +60,7 @@ defmodule SelectoDBDuckDB.Adapter do
   def normalize_execution_result(result), do: {:error, {:invalid_adapter_result, result}}
 
   @impl true
-  def normalize_error(%Selecto.Error{} = error), do: error
+  def normalize_error(%Selecto.Error{} = error), do: Selecto.Error.normalize(error)
 
   # DuckDB messages quote key values, names and SQL text. Only a stable
   # category leaves the read path.
@@ -670,6 +670,11 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   @impl true
+  def rollback(connection, reason) do
+    throw({__MODULE__, :rollback, resolve_connection(connection), reason})
+  end
+
+  @impl true
   def transaction(connection, fun, _opts \\ []) when is_function(fun, 1) do
     resolved_connection = resolve_connection(connection)
     depth = transaction_depth_for(resolved_connection)
@@ -716,6 +721,9 @@ defmodule SelectoDBDuckDB.Adapter do
     error ->
       rollback(connection, depth, error)
   catch
+    :throw, {__MODULE__, :rollback, ^connection, reason} ->
+      rollback(connection, depth, reason)
+
     kind, reason ->
       rollback(connection, depth, {kind, reason})
   after

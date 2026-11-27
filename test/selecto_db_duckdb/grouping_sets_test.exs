@@ -16,7 +16,7 @@ defmodule SelectoDBDuckDB.GroupingSetsTest do
       assert {:ok, _} = Adapter.execute(conn, sql, [], [])
     end
 
-    %{base: Selecto.configure(domain(), conn, adapter: Adapter)}
+    %{base: Selecto.configure!(domain(), conn, adapter: Adapter)}
   end
 
   test "adapter reports cube and grouping sets" do

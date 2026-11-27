@@ -60,7 +60,7 @@ defmodule SelectoDBDuckDB.ComputedShorthandTest do
 
     query =
       domain()
-      |> Selecto.configure(conn, adapter: Adapter)
+      |> Selecto.configure!(conn, adapter: Adapter)
       |> Selecto.select(["id", "lead_days", "lead_bucket"])
       |> Selecto.order_by("id")
 

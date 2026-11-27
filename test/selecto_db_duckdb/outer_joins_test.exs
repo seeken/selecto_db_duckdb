@@ -55,7 +55,7 @@ defmodule SelectoDBDuckDB.OuterJoinsTest do
 
     assert {:ok, {rows, _columns, _aliases}} =
              domain
-             |> Selecto.configure(connection, adapter: Adapter)
+             |> Selecto.configure!(connection, adapter: Adapter)
              |> Selecto.select(["id", "customer.name"])
              |> Selecto.execute(analyze_complexity: false)
 

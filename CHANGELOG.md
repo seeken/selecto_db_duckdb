@@ -4,6 +4,11 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Normalize public read refusals to `%Selecto.Error{code, type, details}` and
+  support opaque rollback reasons from the core transaction boundary. Native
+  call sites use the core 0.6 `configure!/3` constructor; lazy read failures
+  raise `Selecto.Error` directly where streams are supported.
+
 - Governed computed values: the canonical casts and `days_between`
   (`date_diff('day', ...)` of the two dates). JSON text extraction stays
   unsupported.
