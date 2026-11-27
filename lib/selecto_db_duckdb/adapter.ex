@@ -670,6 +670,7 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   @impl true
+  @spec rollback(term(), term()) :: no_return()
   def rollback(connection, reason) do
     throw({__MODULE__, :rollback, resolve_connection(connection), reason})
   end
