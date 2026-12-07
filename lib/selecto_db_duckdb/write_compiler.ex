@@ -231,6 +231,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
                                           {:ok, compiled, offset} ->
       case compile_value(value, opts, offset) do
         {:ok, value} ->
+          value = decimal_integer_parameter(value, field, opts)
+
           assignment = %{
             field: field,
             column: quote_identifier(field),
@@ -250,6 +252,18 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
+  # Duckdbex binds BIGINT from signed 64-bit integers. Wider exact integers
+  # destined for a decimal travel as text rather than through DOUBLE.
+  defp decimal_integer_parameter(%{params: [value]} = compiled, field, opts)
+       when is_integer(value) and
+              (value < -9_223_372_036_854_775_808 or value > 9_223_372_036_854_775_807) do
+    if duckdb_type(fetch_field_type(Keyword.get(opts, :field_types, %{}), field)) == :decimal,
+      do: %{compiled | params: [Integer.to_string(value)]},
+      else: compiled
+  end
+
+  defp decimal_integer_parameter(compiled, _field, _opts), do: compiled
+
   # A guard proves the referenced row exists. A guard that names
   # `tenant_field` must also carry `tenant_value`; the referenced row must then
   # belong to that tenant. Its columns are qualified by a subquery alias so a
@@ -267,17 +281,28 @@ defmodule SelectoDBDuckDB.WriteCompiler do
              %{params: [value]} <-
                Enum.find(assignments, &(to_string(&1.field) == to_string(field))),
              true <- valid_ref?(relation) and valid_ref?(target_field),
-             {:ok, tenant} <- foreign_key_guard_tenant(guard) do
+             {:ok, tenant} <- foreign_key_guard_tenant(guard),
+             {:ok, parameter} <- parameter(value, offset) do
           guard_value =
-            cast_assignment("$#{offset + 1}", field,
-              field_types: Map.get(metadata, :field_types, %{})
+            cast_assignment(
+              parameter.text,
+              field,
+              [field_types: Map.get(metadata, :field_types, %{})],
+              parameter.params
             )
 
-          {text, guard_params} =
-            foreign_key_guard_text(relation, target_field, guard_value, value, tenant, offset)
+          case foreign_key_guard_text(relation, target_field, guard_value, value, tenant, offset) do
+            {:ok, text, guard_params} ->
+              {:cont,
+               {:ok, [text | texts], params ++ guard_params, offset + length(guard_params)}}
 
-          {:cont, {:ok, [text | texts], params ++ guard_params, offset + length(guard_params)}}
+            {:error, _} = error ->
+              {:halt, error}
+          end
         else
+          {:error, %Error{}} = error ->
+            {:halt, error}
+
           _ ->
             {:halt,
              {:error,
@@ -315,7 +340,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   end
 
   defp foreign_key_guard_text(relation, target_field, guard_value, value, nil, _offset) do
-    {"EXISTS (SELECT 1 FROM #{quote_relation(relation)} WHERE " <>
+    {:ok,
+     "EXISTS (SELECT 1 FROM #{quote_relation(relation)} WHERE " <>
        "#{quote_identifier(target_field)} = #{guard_value})", [value]}
   end
 
@@ -328,15 +354,17 @@ defmodule SelectoDBDuckDB.WriteCompiler do
          offset
        ) do
     alias_name = quote_identifier("selecto_fk_parent")
-    tenant_placeholder = SelectoDBDuckDB.Adapter.parameter_placeholder(offset + 2, tenant)
 
-    {IO.iodata_to_binary([
-       "EXISTS (SELECT 1 FROM #{quote_relation(relation)} AS #{alias_name} ",
-       "WHERE #{alias_name}.#{quote_identifier(target_field)} = #{guard_value} ",
-       "AND #{alias_name}.#{quote_identifier(tenant_field)} = ",
-       tenant_placeholder,
-       ")"
-     ]), [value, tenant]}
+    with {:ok, tenant_parameter} <- parameter(tenant, offset + 1) do
+      {:ok,
+       IO.iodata_to_binary([
+         "EXISTS (SELECT 1 FROM #{quote_relation(relation)} AS #{alias_name} ",
+         "WHERE #{alias_name}.#{quote_identifier(target_field)} = #{guard_value} ",
+         "AND #{alias_name}.#{quote_identifier(tenant_field)} = ",
+         tenant_parameter.text,
+         ")"
+       ]), [value, tenant]}
+    end
   end
 
   defp compile_predicate_list([], _separator, _opts, _offset),
@@ -453,14 +481,23 @@ defmodule SelectoDBDuckDB.WriteCompiler do
         Map.get(metadata, :foreign_key_guards, []) != []
       )
 
-  defp cast_assignment(text, field, opts, params \\ []) do
+  defp cast_assignment(text, field, opts, params) do
     declared_type = fetch_field_type(Keyword.get(opts, :field_types, %{}), field) |> duckdb_type()
 
     inferred_type =
       if Keyword.get(opts, :infer_assignment_types?, false),
         do: inferred_parameter_type(params)
 
-    case declared_type || inferred_type do
+    # A logical decimal has no column precision/scale. Casting it to bare
+    # DECIMAL would impose DuckDB's DECIMAL(18,3) before storage/comparison.
+    # Decimal placeholders already carry their exact scale; other inputs keep
+    # their source type so only the destination column performs conversion.
+    type =
+      if declared_type == :decimal,
+        do: inferred_parameter_type(params),
+        else: declared_type || inferred_type
+
+    case type do
       nil -> text
       # Keep the parameter's declared type visible to Duckdbex. DuckDB can
       # otherwise optimize a cast into the destination column and leave an
@@ -477,7 +514,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp inferred_parameter_type([%Date{}]), do: "DATE"
   defp inferred_parameter_type([%NaiveDateTime{}]), do: "TIMESTAMP"
   defp inferred_parameter_type([%DateTime{}]), do: "TIMESTAMPTZ"
-  defp inferred_parameter_type([%{__struct__: Decimal}]), do: "DECIMAL"
+  defp inferred_parameter_type([nil]), do: "VARCHAR"
   defp inferred_parameter_type(_params), do: nil
 
   defp fetch_field_type(types, field) when is_map(types) do
@@ -491,7 +528,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp duckdb_type(type) when type in [:integer, "integer"], do: "INTEGER"
   defp duckdb_type(type) when type in [:bigint, "bigint"], do: "BIGINT"
   defp duckdb_type(type) when type in [:float, "float"], do: "DOUBLE"
-  defp duckdb_type(type) when type in [:decimal, "decimal"], do: "DECIMAL"
+  defp duckdb_type(type) when type in [:decimal, "decimal"], do: :decimal
   defp duckdb_type(type) when type in [:string, "string", :text, "text"], do: "VARCHAR"
   defp duckdb_type(type) when type in [:boolean, "boolean"], do: "BOOLEAN"
   defp duckdb_type(type) when type in [:date, "date"], do: "DATE"
@@ -506,6 +543,12 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp parameter(value, offset) do
     text = SelectoDBDuckDB.Adapter.parameter_placeholder(offset + 1, value)
     {:ok, %{text: IO.iodata_to_binary(text), params: [value]}}
+  rescue
+    ArgumentError ->
+      {:error,
+       Error.new(:invalid_value, "DuckDB write parameter is not representable",
+         details: %{adapter: :duckdb, reason: :parameter_unbindable}
+       )}
   end
 
   defp map_commands(commands, fun) do

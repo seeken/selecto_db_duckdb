@@ -4,6 +4,13 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Preserve exact decimal values in inserts, updates, upserts, batches and nested
+  writes, including foreign-key guards. Earlier versions rounded decimal
+  assignments to three places before writing them to the column, and could
+  reject large values that the column could hold. Values now reach the column
+  without that rounding; its declared scale controls any final rounding.
+  Decimal parameters outside DuckDB's supported precision return a typed error.
+
 - Normalize public read refusals to `%Selecto.Error{code, type, details}` and
   support opaque rollback reasons from the core transaction boundary. Native
   call sites use the core 0.6 `configure!/3` constructor; lazy read failures
