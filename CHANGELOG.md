@@ -11,6 +11,14 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   without that rounding; its declared scale controls any final rounding.
   Decimal parameters outside DuckDB's supported precision return a typed error.
 
+- Normalize declared decimal inputs before binding: integers are exact, floats
+  use `Decimal.from_float/1` (shortest round-trip digits), and trimmed text must
+  be a complete plain decimal literal, optionally signed or exponentiated.
+  Assignment and foreign-key guards use the same exact decimal. Underscore
+  text such as `1_000`, previously accepted by DuckDB, is now refused. Boolean,
+  other nonnumeric values, nonfinite numbers and unsupported precision return
+  `invalid_value` before execution.
+
 - Normalize public read refusals to `%Selecto.Error{code, type, details}` and
   support opaque rollback reasons from the core transaction boundary. Native
   call sites use the core 0.6 `configure!/3` constructor; lazy read failures

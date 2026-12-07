@@ -229,10 +229,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     assignments
     |> Enum.reduce_while({:ok, [], 0}, fn %{field: field, value: value},
                                           {:ok, compiled, offset} ->
-      case compile_value(value, opts, offset) do
+      case compile_assignment_value(value, field, opts, offset) do
         {:ok, value} ->
-          value = decimal_integer_parameter(value, field, opts)
-
           assignment = %{
             field: field,
             column: quote_identifier(field),
@@ -252,17 +250,57 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
-  # Duckdbex binds BIGINT from signed 64-bit integers. Wider exact integers
-  # destined for a decimal travel as text rather than through DOUBLE.
-  defp decimal_integer_parameter(%{params: [value]} = compiled, field, opts)
-       when is_integer(value) and
-              (value < -9_223_372_036_854_775_808 or value > 9_223_372_036_854_775_807) do
-    if duckdb_type(fetch_field_type(Keyword.get(opts, :field_types, %{}), field)) == :decimal,
-      do: %{compiled | params: [Integer.to_string(value)]},
-      else: compiled
+  # Normalize once, before binding. Guards reuse these exact parameters instead
+  # of asking DuckDB to compare VARCHAR/DOUBLE against the parent's scale.
+  defp compile_assignment_value(value, field, opts, offset) do
+    with {:ok, compiled} <- compile_value(value, opts, offset) do
+      if duckdb_type(fetch_field_type(Keyword.get(opts, :field_types, %{}), field)) == :decimal do
+        case compiled.params do
+          [value] -> decimal_parameter(value, offset)
+          [] -> {:ok, compiled}
+        end
+      else
+        {:ok, compiled}
+      end
+    end
   end
 
-  defp decimal_integer_parameter(compiled, _field, _opts), do: compiled
+  defp decimal_parameter(value, offset) do
+    decimal =
+      cond do
+        is_struct(value, Decimal) ->
+          value
+
+        is_integer(value) ->
+          Decimal.new(value)
+
+        is_float(value) ->
+          Decimal.from_float(value)
+
+        is_binary(value) ->
+          # ASCII whitespace only; the complete trimmed input must be a plain
+          # decimal literal. Decimal's parser also accepts spellings we refuse.
+          case Regex.run(
+                 ~r/\A[\x09-\x0D\x20]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)[\x09-\x0D\x20]*\z/,
+                 value,
+                 capture: :all_but_first
+               ) do
+            [literal] -> Decimal.new(literal, max_digits: :infinity, max_exponent: :infinity)
+            _ -> raise ArgumentError, "invalid decimal literal"
+          end
+
+        true ->
+          raise ArgumentError, "invalid decimal value"
+      end
+
+    parameter(decimal, offset)
+  rescue
+    ArgumentError ->
+      {:error,
+       Error.new(:invalid_value, "DuckDB decimal write value is not representable",
+         details: %{adapter: :duckdb, reason: :parameter_unbindable}
+       )}
+  end
 
   # A guard proves the referenced row exists. A guard that names
   # `tenant_field` must also carry `tenant_value`; the referenced row must then
@@ -490,8 +528,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
     # A logical decimal has no column precision/scale. Casting it to bare
     # DECIMAL would impose DuckDB's DECIMAL(18,3) before storage/comparison.
-    # Decimal placeholders already carry their exact scale; other inputs keep
-    # their source type so only the destination column performs conversion.
+    # Declared decimal scalar inputs have already become exact Decimal
+    # placeholders; expressions retain the database expression type.
     type =
       if declared_type == :decimal,
         do: inferred_parameter_type(params),
