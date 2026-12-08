@@ -265,6 +265,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
+  defp decimal_parameter(nil, offset), do: parameter(nil, offset)
+
   defp decimal_parameter(value, offset) do
     decimal =
       cond do

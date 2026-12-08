@@ -49,7 +49,7 @@ defmodule SelectoDBDuckDB.DecimalWriteTest do
     sql!(c, "DROP TABLE d")
     sql!(c, "CREATE TABLE d(id INTEGER PRIMARY KEY, v DECIMAL(12,4))")
 
-    for value <- [12, -12, 0, 12.3456, -0.0001, 0.0, 12.34565, -12.34565] do
+    for value <- [12, -12, 0, 12.3456, -0.0001, 0.0, 12.34565, -12.34565, nil] do
       sql!(c, "DELETE FROM d")
       assert {:ok, _} = Adapter.execute_write_unsafe(c, insert(1, value), [])
 
@@ -58,7 +58,10 @@ defmodule SelectoDBDuckDB.DecimalWriteTest do
           do: Decimal.to_string(Decimal.from_float(value)),
           else: to_string(value)
 
-      expected = scalar(c, "SELECT CAST(CAST('#{text}' AS DECIMAL(12,4)) AS VARCHAR)")
+      expected =
+        if is_nil(value),
+          do: nil,
+          else: scalar(c, "SELECT CAST(CAST('#{text}' AS DECIMAL(12,4)) AS VARCHAR)")
 
       assert stored(c, 1) == expected
     end
@@ -453,7 +456,6 @@ defmodule SelectoDBDuckDB.DecimalWriteTest do
     for value <- [
           true,
           false,
-          nil,
           ~D[2026-01-01],
           %{},
           [],

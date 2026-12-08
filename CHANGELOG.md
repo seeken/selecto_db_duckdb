@@ -15,7 +15,9 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   use `Decimal.from_float/1` (shortest round-trip digits), and trimmed text must
   be a complete plain decimal literal, optionally signed or exponentiated.
   Assignment and foreign-key guards use the same exact decimal. Underscore
-  text such as `1_000`, previously accepted by DuckDB, is now refused. Boolean,
+  text such as `1_000`, previously accepted by DuckDB, is now refused. NULL
+  remains accepted, subject to database constraints and existing foreign-key
+  guards. Boolean,
   other nonnumeric values, nonfinite numbers and unsupported precision return
   `invalid_value` before execution.
 
