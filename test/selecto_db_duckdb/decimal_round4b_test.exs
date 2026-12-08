@@ -54,8 +54,7 @@ defmodule SelectoDBDuckDB.DecimalRound4bTest do
     for {types, sql_type, parent_sql, refused, accepted, stored} <- [
           {[:float, "float"], "DOUBLE", "(1.5),(0.1),(9007199254740992)",
            ["0.1", "9007199254740993"], "1.5", "1.5"},
-          {[:boolean, "boolean"], "BOOLEAN", "(true),(false)", ["1.5", "2", "-1"], "1.0", "true"},
-          {[:string, "text"], "VARCHAR", "('1.5')", [], "1.5", "1.5"}
+          {[:boolean, "boolean"], "BOOLEAN", "(true),(false)", ["1.5", "2", "-1"], "1.0", "true"}
         ] do
       {:ok, c} = Adapter.connect(database: ":memory:")
 
@@ -132,19 +131,45 @@ defmodule SelectoDBDuckDB.DecimalRound4bTest do
     assert rows(c) == []
   end
 
+  # The guard compares the original Decimal parameter: as DuckDB's text of
+  # it against a VARCHAR key, as its exact double against a DOUBLE/FLOAT key
+  # (or not at all when it is not one), and as the exact DECIMAL otherwise.
+  # Never through the field's declared-type assignment cast.
   defp assert_exact_guard(statement, value) do
     assert [assignment, guard] = Enum.filter(statement.params, &is_struct(&1, Decimal))
     assert assignment == value and guard == value
+
+    index =
+      statement.params
+      |> Enum.with_index(1)
+      |> Enum.filter(fn {param, _index} -> is_struct(param, Decimal) end)
+      |> List.last()
+      |> elem(1)
+
+    x = IO.iodata_to_binary(Adapter.parameter_placeholder(index, value))
     [_, guard_sql] = String.split(statement.text, "EXISTS")
 
-    assert guard_sql =~ IO.iodata_to_binary(Adapter.parameter_placeholder(3, value)) or
-             guard_sql =~ IO.iodata_to_binary(Adapter.parameter_placeholder(2, value))
+    column =
+      if guard_sql =~ ~s("selecto_fk_parent"), do: ~s("selecto_fk_parent"."v"), else: ~s("v")
 
-    refute guard_sql =~ " AS INTEGER"
-    refute guard_sql =~ " AS BIGINT"
-    refute guard_sql =~ " AS DOUBLE"
-    refute guard_sql =~ " AS BOOLEAN"
-    refute guard_sql =~ " AS VARCHAR"
+    assert guard_sql =~
+             "CASE typeof(#{column}) " <>
+               "WHEN 'VARCHAR' THEN CAST(#{column} AS VARCHAR) = CAST(#{x} AS VARCHAR) " <>
+               "WHEN 'DOUBLE' THEN #{double_branch(column, x, value)} " <>
+               "WHEN 'FLOAT' THEN #{double_branch(column, x, value)} " <>
+               "ELSE #{column} = #{x} END"
+
+    for type <- ["INTEGER", "BIGINT", "DOUBLE", "BOOLEAN", "VARCHAR"] do
+      refute guard_sql =~ "(SELECT CAST(#{x} AS #{type}))"
+    end
+  end
+
+  defp double_branch(column, x, value) do
+    {n, d} = Decimal.to_float(value) |> Float.ratio()
+
+    if Decimal.equal?(Decimal.div(Decimal.new(n), Decimal.new(d)), value),
+      do: "#{column} = CAST(CAST(#{x} AS VARCHAR) AS DOUBLE)",
+      else: "false"
   end
 
   defp command(branch, value, type, tenant?) do

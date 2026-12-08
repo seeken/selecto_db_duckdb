@@ -412,19 +412,22 @@ defmodule SelectoDBDuckDB.WriteCompiler do
           # A Decimal guard must compare the original exact value, never the
           # rounded/coerced assignment cast. Other values retain the original
           # declared-type-only guard SQL (no inferred guard cast).
-          guard_value =
+          comparison =
             if is_struct(value, Decimal) do
-              parameter.text
+              &decimal_guard_comparison(&1, parameter.text, exact_double?(value))
             else
-              cast_assignment(
-                parameter.text,
-                field,
-                [field_types: Map.get(metadata, :field_types, %{})],
-                []
-              )
+              guard_value =
+                cast_assignment(
+                  parameter.text,
+                  field,
+                  [field_types: Map.get(metadata, :field_types, %{})],
+                  []
+                )
+
+              &"#{&1} = #{guard_value}"
             end
 
-          case foreign_key_guard_text(relation, target_field, guard_value, value, tenant, offset) do
+          case foreign_key_guard_text(relation, target_field, comparison, value, tenant, offset) do
             {:ok, text, guard_params} ->
               {:cont,
                {:ok, [text | texts], params ++ guard_params, offset + length(guard_params)}}
@@ -478,8 +481,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
           denominator == 1 and numerator in [0, 1]
 
         "DOUBLE" ->
-          {float_numerator, float_denominator} = value |> Decimal.to_float() |> Float.ratio()
-          numerator * float_denominator == float_numerator * denominator
+          exact_double?(value)
 
         type when type in [nil, :decimal, "VARCHAR"] ->
           true
@@ -499,6 +501,45 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   end
 
   defp validate_guarded_decimal(_value, _field, _metadata), do: :ok
+
+  # Called only after parameter/2 accepted the value (finite, at most 38
+  # digits and scale), so the float conversion is bounded.
+  defp exact_double?(%Decimal{coef: 0}), do: true
+
+  defp exact_double?(%Decimal{} = value) do
+    {numerator, denominator} = decimal_ratio(value)
+    {float_numerator, float_denominator} = value |> Decimal.to_float() |> Float.ratio()
+    numerator * float_denominator == float_numerator * denominator
+  end
+
+  # The compiler does not know the parent key column's type, and DuckDB
+  # chooses the comparison type from both sides: a VARCHAR key would be cast
+  # to the Decimal's DECIMAL(38,s) (rounding it, and failing on non-numeric
+  # keys), and a DOUBLE/FLOAT key would compare the Decimal as a double.
+  # typeof/1 is bound to a constant for the column, so DuckDB folds the CASE
+  # to a single branch (and without folding, evaluates only the branch every
+  # row takes):
+  #
+  #   * VARCHAR: text equality with DuckDB's own text of the exact Decimal,
+  #     the same text a string field stores. No cast of the key.
+  #   * DOUBLE/FLOAT: only a Decimal that is exactly a double can match, and
+  #     it is compared as that double (decimal text to DOUBLE is correctly
+  #     rounded, so the conversion is exact). Any other Decimal is refused.
+  #   * any other type: the exact DECIMAL comparison, unchanged.
+  defp decimal_guard_comparison(column, decimal, exact_double?) do
+    double =
+      if exact_double?,
+        do: "#{column} = CAST(CAST(#{decimal} AS VARCHAR) AS DOUBLE)",
+        else: "false"
+
+    IO.iodata_to_binary([
+      "CASE typeof(#{column}) ",
+      "WHEN 'VARCHAR' THEN CAST(#{column} AS VARCHAR) = CAST(#{decimal} AS VARCHAR) ",
+      "WHEN 'DOUBLE' THEN #{double} ",
+      "WHEN 'FLOAT' THEN #{double} ",
+      "ELSE #{column} = #{decimal} END"
+    ])
+  end
 
   # parameter/2 has already checked that the normalized precision and scale
   # fit DuckDB. Strip coefficient zeros once before constructing bounded powers.
@@ -528,16 +569,16 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
-  defp foreign_key_guard_text(relation, target_field, guard_value, value, nil, _offset) do
+  defp foreign_key_guard_text(relation, target_field, comparison, value, nil, _offset) do
     {:ok,
      "EXISTS (SELECT 1 FROM #{quote_relation(relation)} WHERE " <>
-       "#{quote_identifier(target_field)} = #{guard_value})", [value]}
+       "#{comparison.(quote_identifier(target_field))})", [value]}
   end
 
   defp foreign_key_guard_text(
          relation,
          target_field,
-         guard_value,
+         comparison,
          value,
          {tenant_field, tenant},
          offset
@@ -548,7 +589,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
       {:ok,
        IO.iodata_to_binary([
          "EXISTS (SELECT 1 FROM #{quote_relation(relation)} AS #{alias_name} ",
-         "WHERE #{alias_name}.#{quote_identifier(target_field)} = #{guard_value} ",
+         "WHERE #{comparison.("#{alias_name}.#{quote_identifier(target_field)}")} ",
          "AND #{alias_name}.#{quote_identifier(tenant_field)} = ",
          tenant_parameter.text,
          ")"
