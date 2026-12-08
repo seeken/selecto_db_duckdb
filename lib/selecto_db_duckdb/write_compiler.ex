@@ -301,7 +301,10 @@ defmodule SelectoDBDuckDB.WriteCompiler do
         is_binary(value) ->
           # ASCII whitespace only; the complete trimmed input must be a plain
           # decimal literal. Decimal's parser also accepts spellings we refuse.
-          literal = Regex.replace(~r/\A[\x09-\x0D\x20]+|[\x09-\x0D\x20]+\z/, value, "")
+          # The trim is a single byte walk from each end (a sub-binary, no
+          # regex), and the 1,000-byte limit is checked before any regex or
+          # Decimal parse sees the text.
+          literal = trim_ascii_whitespace(value)
 
           if byte_size(literal) > 1_000 do
             raise ArgumentError, "decimal literal exceeds 1000 bytes"
@@ -327,6 +330,30 @@ defmodule SelectoDBDuckDB.WriteCompiler do
        Error.new(:invalid_value, "DuckDB decimal write value is not representable",
          details: %{adapter: :duckdb, reason: :parameter_unbindable}
        )}
+  end
+
+  # Linear in the input: each byte is looked at at most once from each end.
+  defp trim_ascii_whitespace(value) do
+    leading = leading_ascii_whitespace(value, 0)
+    rest = binary_part(value, leading, byte_size(value) - leading)
+    trailing = trailing_ascii_whitespace(rest, byte_size(rest))
+    binary_part(rest, 0, trailing)
+  end
+
+  defp leading_ascii_whitespace(<<byte, rest::binary>>, count)
+       when byte in 9..13 or byte == 32,
+       do: leading_ascii_whitespace(rest, count + 1)
+
+  defp leading_ascii_whitespace(_value, count), do: count
+
+  defp trailing_ascii_whitespace(_value, 0), do: 0
+
+  defp trailing_ascii_whitespace(value, size) do
+    byte = :binary.at(value, size - 1)
+
+    if byte in 9..13 or byte == 32,
+      do: trailing_ascii_whitespace(value, size - 1),
+      else: size
   end
 
   defp driver_decimal_coefficient(coefficient, width)
