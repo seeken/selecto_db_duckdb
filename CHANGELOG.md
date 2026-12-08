@@ -38,26 +38,36 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   - a VARCHAR key is compared as text with DuckDB's text of the Decimal,
     which has no trailing fractional zeros, no exponent and no `+` sign
     (Decimal `1.50` compares as `'1.5'`, `1E+2` as `'100'`). That is also the text a string or text field
-    stores, so string fields again compare text with text as dc66610 did, and
+    stores, so string fields compare text with text, as they did before, and
     the stored text always equals a parent key. Keys spelled any other way
     (`'1.50'`, `'+2'`, `'1E+2'`, `' 1.5'`) are refused for Decimal values,
-    whatever the field type. Non-numeric keys elsewhere in the parent table
-    no longer fail the statement.
+    whatever the field type. A Decimal that needs all 38 decimal places has
+    no leading zero in that text (`1E-38` compares as `'.000…01'`).
+    Non-numeric keys elsewhere in a VARCHAR parent column no longer fail the
+    statement.
   - a DOUBLE or FLOAT key matches only a Decimal that is exactly a double,
     compared as that double; any other Decimal (for example `0.1` or
     `1.0000000000000001`) is refused with `cardinality_mismatch`.
   - any other key type keeps the exact DECIMAL comparison. DuckDB's 38-digit
     limit (see README) still fails the statement when a parent key cannot be
-    widened to the Decimal's scale.
+    widened to the Decimal's scale. An ENUM or JSON key is not VARCHAR to
+    `typeof`, so it takes this branch too: DuckDB casts each key to the
+    Decimal's scale, which can round it (key `'1.5'` matches Decimal `2`),
+    and a key that is not a number fails the statement. A BOOLEAN key
+    matches Decimal `1` or `0`. Use a VARCHAR or numeric key for exact
+    Decimal comparison.
+  The guard repeats the bound Decimal once per branch, which adds about
+  0.1 to 0.35 ms to a guarded Decimal write against a non-text key; a text
+  key is no longer cast row by row and is much faster on large tables.
   A guarded Decimal that a declared non-decimal type cannot hold exactly is
   refused with `invalid_value`, including fractional or out-of-range
   integers, inexact DOUBLE values, and BOOLEAN values other than 0 or 1.
   NULL under a guard on a field with no DuckDB type mapping (untyped, or a
-  type such as `:json`) now reports `cardinality_mismatch` where dc66610
-  reported `execution_failed`.
+  type such as `:json`) now reports `cardinality_mismatch` where it
+  used to report `execution_failed`.
   Values needing more than 38 decimal places (for example the float 1.5e-38
   or text `"1e-39"` on a decimal/numeric field) are now refused with
-  `invalid_value` where dc66610 stored 0.
+  `invalid_value` where 0 used to be stored.
   Limits: the guard proves a parent key equal to the Decimal; what is stored
   is the assignment cast to the child column. A field with no declared type
   cannot be held to "stored equals compared", because the compiler does not

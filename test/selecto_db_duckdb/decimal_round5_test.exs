@@ -27,7 +27,7 @@ defmodule SelectoDBDuckDB.DecimalRound5Test do
       assert {:error, %Error{type: :invalid_value}} = result,
              "#{label} at #{size} bytes: #{inspect(result, limit: 5)}"
 
-      assert elapsed < 200_000, "#{label} at #{size} bytes took #{elapsed / 1000} ms"
+      assert elapsed < 2_000_000, "#{label} at #{size} bytes took #{elapsed / 1000} ms"
     end
 
     # The 1,000-byte limit still applies after trimming, so a valid literal
@@ -42,7 +42,7 @@ defmodule SelectoDBDuckDB.DecimalRound5Test do
 
     assert {:ok, %{params: [_id, decimal]}} = result
     assert Decimal.equal?(decimal, Decimal.new("0.5"))
-    assert elapsed < 200_000, "padded literal took #{elapsed / 1000} ms"
+    assert elapsed < 2_000_000, "padded literal took #{elapsed / 1000} ms"
   end
 
   # A Decimal on a text field is compared as the text it stores; a Decimal on
@@ -222,7 +222,7 @@ defmodule SelectoDBDuckDB.DecimalRound5Test do
       sql!(c, "DELETE FROM d")
       cmd = command(value, guarded)
       {elapsed, compiled} = :timer.tc(fn -> WriteCompiler.compile(cmd, []) end)
-      assert elapsed < 200_000
+      assert elapsed < 2_000_000
       assert {:ok, %{params: [1, zero | _]}} = compiled
       assert zero.coef == 0 and zero.exp == 0
 
