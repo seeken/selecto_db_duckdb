@@ -26,6 +26,16 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   booleans, other nonnumeric values, nonfinite numbers and unsupported precision
   return `invalid_value` before execution.
 
+- Under a foreign-key guard, a Decimal value is now compared exactly for a
+  field of any declared type or none. A guarded Decimal that a declared
+  non-decimal type cannot hold exactly is refused with `invalid_value`,
+  including fractional or out-of-range integers, inexact DOUBLE values, and
+  BOOLEAN values other than 0 or 1. NULL on an untyped guarded field now reports
+  `cardinality_mismatch` where dc66610 reported `execution_failed`.
+  Values needing more than 38 decimal places (for example the float 1.5e-38
+  or text `"1e-39"` on a decimal/numeric field) are now refused with
+  `invalid_value` where dc66610 stored 0.
+
 - Normalize public read refusals to `%Selecto.Error{code, type, details}` and
   support opaque rollback reasons from the core transaction boundary. Native
   call sites use the core 0.6 `configure!/3` constructor; lazy read failures
