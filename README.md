@@ -76,16 +76,29 @@ columns with a width of 19 or more.
 
 Portable writes (`execute_write/3`, `execute_write_unsafe/3`) return these
 widths exactly: inserts, updates, upserts, deletes, batches and graphs,
-named `RETURNING` columns and `RETURNING *`. Each returned column is returned
-together with DuckDB's text of it, and the adapter rebuilds the value from that
-text. A returned STRUCT, MAP or UNION column whose value holds a non-NULL DECIMAL
-of width 10 to 18 (of any size) is refused with `:unsupported_returning` and
-the write is rolled back; leave it out of `RETURNING` or widen the DECIMAL.
-NULL values, and values whose DECIMALs are NULL, are returned. A guarded write re-reads the written
-rows by their exact key, and a graph child binds its parent's exact returned
-key. A driver tuple of width 10 to 18 passed as the value of a field declared
-decimal is still refused with `:invalid_value`, since the adapter cannot tell
-whether it was truncated.
+named `RETURNING` columns and `RETURNING *`. The adapter adds DuckDB's type
+(`typeof`) of every returned column to the `RETURNING` clause, and DuckDB's
+text of each column whose type mentions a DECIMAL of width 10 to 19. It
+rebuilds each DECIMAL of width 10 to 18, alone or in a list, from that text and
+checks it against the driver's value.
+
+A returned STRUCT, MAP or UNION column whose type holds a DECIMAL of width 10
+to 18 is walked by that type. If it holds a non-NULL such DECIMAL (of any
+size), the write is refused with `:unsupported_returning` and rolled back;
+leave the column out of `RETURNING` or widen the DECIMAL. NULL DECIMALs and
+everything else in it, dates and intervals included, are returned as the
+driver gives them. If the adapter cannot parse the column's type text, it
+refuses any value holding a 3-tuple of DECIMAL shape, which also refuses a
+DATE in October to December or an INTERVAL of 10 to 18 days.
+
+A guarded write re-reads the written rows by their exact key. A graph child
+binds its parent's exact returned key: values of columns whose type is a
+DECIMAL of width 10 to 18 are bound as `Decimal`, and no other value is
+converted. A returned DECIMAL of width 19 to 38 bound into a child field with
+no declared type fails with `:execution_failed`; declare the field decimal. A
+driver tuple of width 10 to 18 passed as the value of a field declared decimal
+is still refused with `:invalid_value`, since the adapter cannot tell whether
+it was truncated.
 
 ## Governed writes
 

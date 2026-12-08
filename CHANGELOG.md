@@ -15,13 +15,15 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
     another in-scope row had it. Guarded writes now re-read by the exact key.
   - A graph child bound its parent's truncated key: a child field with no
     declared type stored the wrong key, and a field declared decimal was
-    refused with `invalid_value`. Children now bind the exact key.
+    refused with `invalid_value`. A sync node's cleanup deleted the child row
+    the graph had just written and kept the stale row holding the truncated
+    key. Children now bind the exact key, and cleanup keeps the written row.
 
-  A returned STRUCT, MAP or UNION column whose value holds a non-NULL DECIMAL
-  of width 10 to 18 is refused with `unsupported_returning` and the write
-  rolled back. Reads keep
-  the driver's limit; see "DECIMAL widths 10 to 18" in the README for it and
-  its workarounds.
+  A returned STRUCT, MAP or UNION column is checked by its type: one that
+  holds a non-NULL DECIMAL of width 10 to 18 is refused with
+  `unsupported_returning` and the write rolled back; NULL DECIMALs, dates and
+  intervals in it are returned. Reads keep the driver's limit; see "DECIMAL
+  widths 10 to 18" in the README for it and its workarounds.
 
 - Preserve exact decimal values in inserts, updates, upserts, batches and nested
   writes, including foreign-key guards. Earlier versions rounded decimal
@@ -46,8 +48,8 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   guards. Driver decimal tuples of widths 1–9 and 19–38 normalize exactly.
   Widths 10–18 passed as values return `invalid_value` because the driver
   truncates them; pass the value itself or declare the key with at least 19
-  digits. Returned parent keys bound into graph children are exact at every
-  width (see above). Malformed decimal tuples,
+  digits. Returned parent keys of widths 10–18 bound into graph children are
+  exact (see above). Malformed decimal tuples,
   booleans, other nonnumeric values, nonfinite numbers and unsupported precision
   return `invalid_value` before execution.
 
