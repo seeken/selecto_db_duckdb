@@ -69,6 +69,15 @@ defmodule SelectoDBDuckDB.PostImageTest do
     assert stored(c) == [[1, "T1", "S1", "a"]]
   end
 
+  test "a refusal names DuckDB", %{connection: c} do
+    assert {:error,
+            %Error{
+              type: :query_enforcement,
+              message: "DuckDB the written rows left the trusted write scope",
+              details: %{code: :query_rule_violation, adapter: :duckdb}
+            }} = Adapter.execute_write_unsafe(c, update([{"site", "S9"}], site("S1")), [])
+  end
+
   test "a temp table shadowing main is the relation re-read", %{connection: c} do
     exec!(
       c,

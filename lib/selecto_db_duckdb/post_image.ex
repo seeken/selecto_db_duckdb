@@ -239,8 +239,8 @@ defmodule SelectoDBDuckDB.PostImage do
   defp refused(code, message),
     do:
       {:error,
-       Error.new(:query_enforcement, "SQLite " <> message,
-         details: %{code: code, adapter: :sqlite}
+       Error.new(:query_enforcement, "DuckDB " <> message,
+         details: %{code: code, adapter: :duckdb}
        )}
 
   defp quote_id(identifier),
