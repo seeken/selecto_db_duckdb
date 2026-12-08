@@ -418,13 +418,13 @@ defmodule SelectoDBDuckDB.WriteCompiler do
              true <- valid_ref?(relation) and valid_ref?(target_field),
              {:ok, tenant} <- foreign_key_guard_tenant(guard),
              {:ok, parameter} <- parameter(value, offset),
-             :ok <- validate_guarded_decimal(value, field, metadata) do
+             {:ok, exact_double?} <- validate_guarded_decimal(value, field, metadata) do
           # A Decimal guard must compare the original exact value, never the
           # rounded/coerced assignment cast. Other values retain the original
           # declared-type-only guard SQL (no inferred guard cast).
           comparison =
             if is_struct(value, Decimal) do
-              &decimal_guard_comparison(&1, parameter.text, exact_double?(value))
+              &decimal_guard_comparison(&1, parameter.text, exact_double?)
             else
               guard_value =
                 cast_assignment(
@@ -475,9 +475,14 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   # The exact guard alone cannot prevent a destination cast from losing
   # information (DOUBLE comparisons can coerce the Decimal too). Refuse these
   # conversions before execution, only for Decimal values on guarded fields.
+  # Returns whether the Decimal is exactly a double, for the guard.
   defp validate_guarded_decimal(%Decimal{} = value, field, metadata) do
     type = fetch_field_type(Map.get(metadata, :field_types, %{}), field) |> duckdb_type()
+    # One pass over the coefficient's digits; everything below works on at
+    # most 38 significant digits.
+    value = significant_decimal(value)
     {numerator, denominator} = decimal_ratio(value)
+    exact_double? = exact_double?(value, numerator, denominator)
 
     exact? =
       case type do
@@ -491,7 +496,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
           denominator == 1 and numerator in [0, 1]
 
         "DOUBLE" ->
-          exact_double?(value)
+          exact_double?
 
         type when type in [nil, :decimal, "VARCHAR"] ->
           true
@@ -501,7 +506,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
       end
 
     if exact? do
-      :ok
+      {:ok, exact_double?}
     else
       {:error,
        Error.new(:invalid_value, "guarded Decimal is not exactly representable by the field type",
@@ -510,14 +515,13 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
-  defp validate_guarded_decimal(_value, _field, _metadata), do: :ok
+  defp validate_guarded_decimal(_value, _field, _metadata), do: {:ok, nil}
 
   # Called only after parameter/2 accepted the value (finite, at most 38
-  # digits and scale), so the float conversion is bounded.
-  defp exact_double?(%Decimal{coef: 0}), do: true
+  # significant digits and scale), so the float conversion is bounded.
+  defp exact_double?(%Decimal{coef: 0}, _numerator, _denominator), do: true
 
-  defp exact_double?(%Decimal{} = value) do
-    {numerator, denominator} = decimal_ratio(value)
+  defp exact_double?(%Decimal{} = value, numerator, denominator) do
     {float_numerator, float_denominator} = value |> Decimal.to_float() |> Float.ratio()
     numerator * float_denominator == float_numerator * denominator
   end
@@ -553,13 +557,23 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
   # parameter/2 has already checked that the normalized precision and scale
   # fit DuckDB. Strip coefficient zeros once before constructing bounded powers.
+  defp significant_decimal(%Decimal{coef: 0} = value), do: value
+
+  defp significant_decimal(%Decimal{coef: coefficient, exp: exponent} = value) do
+    digits = Integer.to_string(coefficient)
+    significant = String.trim_trailing(digits, "0")
+
+    %Decimal{
+      value
+      | coef: String.to_integer(significant),
+        exp: exponent + byte_size(digits) - byte_size(significant)
+    }
+  end
+
   defp decimal_ratio(%Decimal{coef: 0}), do: {0, 1}
 
   defp decimal_ratio(%Decimal{sign: sign, coef: coefficient, exp: exponent}) do
-    digits = Integer.to_string(coefficient)
-    significant = String.trim_trailing(digits, "0")
-    exponent = exponent + byte_size(digits) - byte_size(significant)
-    numerator = sign * String.to_integer(significant)
+    numerator = sign * coefficient
 
     if exponent < 0,
       do: {numerator, Integer.pow(10, -exponent)},
