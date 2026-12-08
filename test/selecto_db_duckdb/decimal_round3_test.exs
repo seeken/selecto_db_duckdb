@@ -151,23 +151,19 @@ defmodule SelectoDBDuckDB.DecimalRound3Test do
     @width width
     @scale scale
     @texts texts
-    test "graph DECIMAL(#{width},#{scale}) returned keys refuse with guidance and roll back", %{
-      conn: c
-    } do
+    test "graph DECIMAL(#{width},#{scale}) returned keys bind the exact value", %{conn: c} do
       sql!(c, "CREATE TABLE parents(v DECIMAL(#{@width},#{@scale}) PRIMARY KEY)")
       sql!(c, "CREATE TABLE d(id INTEGER PRIMARY KEY, v DECIMAL(#{@width},#{@scale}))")
 
       for text <- @texts, guarded <- [false, true] do
-        assert {:error, %Error{type: :invalid_value, message: message, details: details}} =
+        sql!(c, "DELETE FROM d")
+        sql!(c, "DELETE FROM parents")
+
+        assert {:ok, %{rows: [%{"v" => {_unscaled, @width, @scale}}]}} =
                  Adapter.execute_write_unsafe(c, key_graph(text, guarded), [])
 
-        assert message =~ "driver cannot return decimal widths 10 to 18 exactly"
-        assert message =~ "pass the value itself"
-        assert message =~ "19 or more digits"
-        assert details.reason == :inexact_driver_decimal
-        assert details.width == @width
-        assert rows(c, "SELECT count(*) FROM parents") == [[0]]
-        assert rows(c, "SELECT count(*) FROM d") == [[0]]
+        assert rows(c, "SELECT CAST(v AS VARCHAR) FROM parents") == [[text]]
+        assert rows(c, "SELECT CAST(v AS VARCHAR) FROM d") == [[text]]
       end
     end
   end

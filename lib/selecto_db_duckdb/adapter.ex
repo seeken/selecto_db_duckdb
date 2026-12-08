@@ -405,27 +405,38 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
+  # Children bind returned values from `bindings`, where returned DECIMALs of
+  # width 10 to 18 (exact after DecimalReturning) are Decimal structs: the
+  # write compiler refuses such driver tuples because a read could have
+  # truncated them. `results` keeps the driver shape for the caller.
   defp execute_graph(connection, graph, opts) do
     graph.nodes
-    |> Enum.reduce_while({:ok, %{}, 0, []}, fn node, {:ok, results, affected_rows, strategies} ->
-      with {:ok, materialized} <- Materializer.materialize_node(node, results),
+    |> Enum.reduce_while({:ok, %{}, %{}, 0, []}, fn node,
+                                                    {:ok, results, bindings, affected_rows,
+                                                     strategies} ->
+      with {:ok, materialized} <- Materializer.materialize_node(node, bindings),
            {:ok, node_results, node_affected} <-
              execute_graph_node(connection, materialized, opts) do
-        next_results =
+        node_results =
+          Map.new(node_results, fn {row_id, result} -> {{node.id, row_id}, result} end)
+
+        next_bindings =
           Map.merge(
-            results,
-            Map.new(node_results, fn {row_id, result} -> {{node.id, row_id}, result} end)
+            bindings,
+            Map.new(node_results, fn {key, result} ->
+              {key, SelectoDBDuckDB.DecimalReturning.bindable(result)}
+            end)
           )
 
         {:cont,
-         {:ok, next_results, affected_rows + node_affected,
+         {:ok, Map.merge(results, node_results), next_bindings, affected_rows + node_affected,
           strategies ++ [{node.id, :ordered_fallback}]}}
       else
         {:error, _} = error -> {:halt, error}
       end
     end)
     |> case do
-      {:ok, results, affected_rows, strategies} ->
+      {:ok, results, _bindings, affected_rows, strategies} ->
         {:ok,
          %Result{
            operation: :graph,
@@ -496,12 +507,18 @@ defmodule SelectoDBDuckDB.Adapter do
   defp execute_guarded_statement(connection, command, statement, opts) do
     case SelectoDBDuckDB.PostImage.prepare(command) do
       {:plain, _command} ->
-        execute(connection, statement.text, statement.params, opts)
+        execute_returning(connection, command.returning, statement, opts)
 
       {:post_image, command} ->
-        text = SelectoDBDuckDB.PostImage.returning(statement.text, command)
+        statement = %{
+          statement
+          | text: SelectoDBDuckDB.PostImage.returning(statement.text, command)
+        }
 
-        with {:ok, query_result} <- execute(connection, text, statement.params, opts),
+        returned = SelectoDBDuckDB.PostImage.returned_columns(command)
+
+        with {:ok, query_result} <-
+               execute_returning(connection, returned, statement, opts),
              {query_result, keys} = SelectoDBDuckDB.PostImage.split_result(query_result, command),
              :ok <-
                SelectoDBDuckDB.PostImage.verify(
@@ -512,6 +529,17 @@ defmodule SelectoDBDuckDB.Adapter do
                ) do
           {:ok, query_result}
         end
+    end
+  end
+
+  # Duckdbex truncates DECIMAL widths 10 to 18; a portable write's RETURNING
+  # values are rebuilt from text returned beside them
+  # (SelectoDBDuckDB.DecimalReturning).
+  defp execute_returning(connection, returned, statement, opts) do
+    {text, plan} = SelectoDBDuckDB.DecimalReturning.returning(statement.text, returned)
+
+    with {:ok, result} <- execute(connection, text, statement.params, opts) do
+      SelectoDBDuckDB.DecimalReturning.finish_returning(result, plan)
     end
   end
 

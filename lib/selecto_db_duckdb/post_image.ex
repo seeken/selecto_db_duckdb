@@ -42,6 +42,16 @@ defmodule SelectoDBDuckDB.PostImage do
     end
   end
 
+  @doc false
+  # The columns the statement returns after returning/2, in order.
+  def returned_columns(%Command{metadata: %{post_image: %{key: key}}, returning: returning}) do
+    cond do
+      returns_keys?(returning, key) -> returning
+      returning == :none -> key
+      true -> Enum.map(returning, &to_string/1) ++ key
+    end
+  end
+
   defp returns_keys?(:all, _key), do: true
 
   defp returns_keys?(fields, key) when is_list(fields),
