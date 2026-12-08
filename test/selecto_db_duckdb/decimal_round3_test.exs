@@ -2,7 +2,7 @@ defmodule SelectoDBDuckDB.DecimalRound3Test do
   use ExUnit.Case, async: false
 
   alias Selecto.Write.{Batch, Command, Error, Graph, Result}
-  alias Selecto.Write.Graph.{Node, Row}
+  alias Selecto.Write.Graph.{Binding, Node, Row}
   alias SelectoDBDuckDB.{Adapter, WriteCompiler}
 
   setup do
@@ -110,6 +110,207 @@ defmodule SelectoDBDuckDB.DecimalRound3Test do
 
       assert rows(c, "SELECT id, CAST(v AS VARCHAR) FROM d") == before
     end
+  end
+
+  for {width, scale, values} <- [
+        {4, 2, ~w(99.99 -99.99 0.01 -0.01 0.00)},
+        {9, 2, ~w(9999999.99 -9999999.99 0.01 -0.01 0.00)},
+        {19, 4, ~w(999999999999999.9999 -999999999999999.9999 0.0001 -0.0001 0.0000)},
+        {38, 10,
+         ~w(9999999999999999999999999999.9999999999 -9999999999999999999999999999.9999999999 0.0000000001 -0.0000000001 0.0000000000 1844674407.3709551615 1844674407.3709551616 -1844674407.3709551616 -1844674407.3709551617)}
+      ] do
+    @width width
+    @scale scale
+    @values values
+    test "graph returned DECIMAL(#{width},#{scale}) parent keys bind exactly at both ends", %{
+      conn: c
+    } do
+      sql!(c, "CREATE TABLE parents(v DECIMAL(#{@width},#{@scale}) PRIMARY KEY)")
+      sql!(c, "CREATE TABLE d(id INTEGER PRIMARY KEY, v DECIMAL(#{@width},#{@scale}))")
+
+      for text <- @values, guarded <- [false, true] do
+        sql!(c, "DELETE FROM d")
+        sql!(c, "DELETE FROM parents")
+        assert {:ok, _} = Adapter.execute_write_unsafe(c, key_graph(text, guarded), [])
+        assert rows(c, "SELECT CAST(v AS VARCHAR) FROM parents") == [[text]]
+        assert rows(c, "SELECT CAST(v AS VARCHAR) FROM d") == [[text]]
+        # Compare the actual native tuple to the same row's text through normal
+        # assignment compilation, rather than decoding with a test-only helper.
+        assert [[tuple, ^text]] = rows(c, "SELECT v, CAST(v AS VARCHAR) FROM parents")
+        assert {:ok, statement} = WriteCompiler.compile(command(:update, tuple), [])
+        assert [%Decimal{} = parameter, 1] = statement.params
+        assert Decimal.equal?(parameter, Decimal.new(text, max_digits: 80))
+      end
+    end
+  end
+
+  for {width, scale, texts} <- [
+        {12, 4, ~w(12.3456 -12.3456 99999999.9999 -99999999.9999)},
+        {18, 3, ~w(0.001 -0.001 123456789012345.678 -123456789012345.678)}
+      ] do
+    @width width
+    @scale scale
+    @texts texts
+    test "graph DECIMAL(#{width},#{scale}) returned keys refuse with guidance and roll back", %{
+      conn: c
+    } do
+      sql!(c, "CREATE TABLE parents(v DECIMAL(#{@width},#{@scale}) PRIMARY KEY)")
+      sql!(c, "CREATE TABLE d(id INTEGER PRIMARY KEY, v DECIMAL(#{@width},#{@scale}))")
+
+      for text <- @texts, guarded <- [false, true] do
+        assert {:error, %Error{type: :invalid_value, message: message, details: details}} =
+                 Adapter.execute_write_unsafe(c, key_graph(text, guarded), [])
+
+        assert message =~ "driver cannot return decimal widths 10 to 18 exactly"
+        assert message =~ "pass the value itself"
+        assert message =~ "19 or more digits"
+        assert details.reason == :inexact_driver_decimal
+        assert details.width == @width
+        assert rows(c, "SELECT count(*) FROM parents") == [[0]]
+        assert rows(c, "SELECT count(*) FROM d") == [[0]]
+      end
+    end
+  end
+
+  test "trusted returned tuples normalize exactly for every width and scalar write form", %{
+    conn: c
+  } do
+    for width <- Enum.to_list(1..9) ++ Enum.to_list(19..38), scale <- [0, width] do
+      sql!(c, "DROP TABLE IF EXISTS d")
+      sql!(c, "DROP TABLE IF EXISTS parents")
+      sql!(c, "CREATE TABLE d(id INTEGER PRIMARY KEY, v DECIMAL(#{width},#{scale}))")
+      sql!(c, "CREATE TABLE parents(v DECIMAL(#{width},#{scale}))")
+      limit = Integer.pow(10, width) - 1
+
+      for coefficient <- [limit, -limit, 0] do
+        sql!(c, "DELETE FROM parents")
+
+        text =
+          Decimal.new(if(coefficient < 0, do: -1, else: 1), abs(coefficient), -scale)
+          |> Decimal.to_string(:normal)
+
+        sql!(c, "INSERT INTO parents VALUES ('#{text}')")
+        assert [[tuple, expected]] = rows(c, "SELECT v, CAST(v AS VARCHAR) FROM parents")
+
+        for branch <- [:insert, :update, :upsert_insert, :upsert_conflict],
+            value <- [tuple, {:literal, tuple}, {:context, :v}] do
+          sql!(c, "DELETE FROM d")
+          if branch in [:update, :upsert_conflict], do: sql!(c, "INSERT INTO d VALUES(1,0)")
+          cmd = command(branch, value)
+
+          cmd = %{
+            cmd
+            | metadata:
+                Map.put(cmd.metadata, :foreign_key_guards, [
+                  %{field: :v, relation: :parents, target_field: :v}
+                ])
+          }
+
+          Decimal.Context.with(%{Decimal.Context.get() | precision: 3}, fn ->
+            assert {:ok, statement} = WriteCompiler.compile(cmd, context: %{v: tuple})
+            assert [assignment, guard] = Enum.filter(statement.params, &is_struct(&1, Decimal))
+            assert assignment == guard
+            assert Decimal.equal?(assignment, Decimal.new(expected, max_digits: 80))
+            assert {:ok, _} = Adapter.execute_write_unsafe(c, cmd, context: %{v: tuple})
+          end)
+
+          assert rows(c, "SELECT CAST(v AS VARCHAR) FROM d") == [[expected]]
+        end
+      end
+    end
+  end
+
+  test "tuple validation accepts native limbs and refuses malformed forms and every truncated width" do
+    assert {:ok, _} = WriteCompiler.compile(command(:insert, {{0, -1}, 20, 0}), [])
+
+    for tuple <- [
+          {},
+          {1},
+          {1, 4},
+          {1, 4, 2, 0},
+          {1.0, 4, 2},
+          {"1", 4, 2},
+          {1, 0, 0},
+          {1, 39, 0},
+          {1, 4.0, 2},
+          {1, 4, -1},
+          {1, 4, 5},
+          {1, 4, 2.0},
+          {10_000, 4, 2},
+          {-10_000, 4, 2},
+          {{1, 0}, 9, 2},
+          {1, 19, 2},
+          {{1}, 19, 2},
+          {{1, 0, 0}, 19, 2},
+          {{-1, 0}, 19, 2},
+          {{18_446_744_073_709_551_616, 0}, 38, 2},
+          {{0, 9_223_372_036_854_775_808}, 38, 2},
+          {{0, -9_223_372_036_854_775_809}, 38, 2},
+          {{0, 1.0}, 19, 2},
+          {{1.0, 0}, 19, 2},
+          {{0, 1}, 19, 2},
+          {{0, -1}, 19, 2},
+          {{0, 9_223_372_036_854_775_807}, 38, 2}
+        ],
+        branch <- [:insert, :update, :upsert_conflict],
+        value <- [tuple, {:literal, tuple}, {:context, :v}] do
+      assert {:error, %Error{type: :invalid_value}} =
+               WriteCompiler.compile(command(branch, value), context: %{v: tuple})
+    end
+
+    for width <- 10..18, scale <- [0, width], coefficient <- [0, 1, -1] do
+      assert {:error, %Error{type: :invalid_value, details: %{reason: :inexact_driver_decimal}}} =
+               WriteCompiler.compile(command(:insert, {coefficient, width, scale}), [])
+    end
+  end
+
+  defp key_graph(text, guarded) do
+    parent = %Command{
+      operation: :insert,
+      relation: :parents,
+      assignments: [%{field: :v, value: Decimal.new(text, max_digits: 80)}],
+      metadata: %{field_types: %{v: :decimal}},
+      returning: [:v]
+    }
+
+    child = command(:insert, nil)
+
+    metadata =
+      if guarded,
+        do:
+          Map.put(child.metadata, :foreign_key_guards, [
+            %{field: :v, relation: :parents, target_field: :v}
+          ]),
+        else: child.metadata
+
+    child = %{child | assignments: [%{field: :id, value: 1}], metadata: metadata}
+
+    nodes = [
+      %Node{
+        id: "parent",
+        path: [],
+        relation: :parents,
+        strategy: :ordered,
+        rows: [%Row{id: "p", path: [], command: parent}]
+      },
+      %Node{
+        id: "child",
+        path: [:children],
+        relation: :d,
+        strategy: :ordered,
+        rows: [
+          %Row{
+            id: "c",
+            path: [:children, 0],
+            command: child,
+            bindings: [%Binding{field: :v, from_node: "parent", from_row: "p", from_field: :v}]
+          }
+        ]
+      }
+    ]
+
+    {:ok, graph} = Graph.new(nodes, {"parent", "p"}, metadata: %{root_returning: [:v]})
+    graph
   end
 
   defp command(branch, value) do

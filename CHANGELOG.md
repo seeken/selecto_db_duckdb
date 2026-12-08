@@ -17,9 +17,12 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   Assignment and foreign-key guards use the same exact decimal. Underscore
   text such as `1_000`, previously accepted by DuckDB, is now refused. NULL
   remains accepted, subject to database constraints and existing foreign-key
-  guards. Boolean,
-  other nonnumeric values, nonfinite numbers and unsupported precision return
-  `invalid_value` before execution.
+  guards. Driver decimal tuples of widths 1–9 and 19–38 normalize exactly,
+  including returned parent keys bound into graph children. Widths 10–18
+  return `invalid_value` because the driver truncates them; pass the value
+  itself or declare the key with at least 19 digits. Malformed decimal tuples,
+  booleans, other nonnumeric values, nonfinite numbers and unsupported precision
+  return `invalid_value` before execution.
 
 - Normalize public read refusals to `%Selecto.Error{code, type, details}` and
   support opaque rollback reasons from the core transaction boundary. Native

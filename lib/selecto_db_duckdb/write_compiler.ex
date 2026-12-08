@@ -267,6 +267,21 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
   defp decimal_parameter(nil, offset), do: parameter(nil, offset)
 
+  defp decimal_parameter({coefficient, width, scale}, offset)
+       when is_integer(width) and width in 1..38 and is_integer(scale) and scale >= 0 and
+              scale <= width do
+    with {:ok, coefficient} <- driver_decimal_coefficient(coefficient, width) do
+      if abs(coefficient) < Integer.pow(10, width) do
+        decimal_parameter(
+          Decimal.new(if(coefficient < 0, do: -1, else: 1), abs(coefficient), -scale),
+          offset
+        )
+      else
+        invalid_driver_decimal()
+      end
+    end
+  end
+
   defp decimal_parameter(value, offset) do
     decimal =
       cond do
@@ -302,6 +317,39 @@ defmodule SelectoDBDuckDB.WriteCompiler do
        Error.new(:invalid_value, "DuckDB decimal write value is not representable",
          details: %{adapter: :duckdb, reason: :parameter_unbindable}
        )}
+  end
+
+  defp driver_decimal_coefficient(coefficient, width)
+       when is_integer(coefficient) and width in 1..9,
+       do: {:ok, coefficient}
+
+  defp driver_decimal_coefficient(coefficient, width)
+       when is_integer(coefficient) and width in 10..18 do
+    {:error,
+     Error.new(
+       :invalid_value,
+       "DuckDB driver cannot return decimal widths 10 to 18 exactly; " <>
+         "pass the value itself or declare the key with 19 or more digits",
+       details: %{adapter: :duckdb, reason: :inexact_driver_decimal, width: width}
+     )}
+  end
+
+  defp driver_decimal_coefficient({lower, upper}, width)
+       when width in 19..38 and is_integer(lower) and lower >= 0 and
+              lower <= 18_446_744_073_709_551_615 and is_integer(upper) and
+              upper >= -9_223_372_036_854_775_808 and upper <= 9_223_372_036_854_775_807 do
+    # Duckdbex decimal limbs are {unsigned lower, signed upper}, unlike its
+    # ordinary HUGEINT tuples. Reconstruct the signed coefficient exactly.
+    {:ok, upper * 18_446_744_073_709_551_616 + lower}
+  end
+
+  defp driver_decimal_coefficient(_coefficient, _width), do: invalid_driver_decimal()
+
+  defp invalid_driver_decimal do
+    {:error,
+     Error.new(:invalid_value, "DuckDB decimal driver tuple is malformed",
+       details: %{adapter: :duckdb, reason: :parameter_unbindable}
+     )}
   end
 
   # A guard proves the referenced row exists. A guard that names
