@@ -380,14 +380,22 @@ defmodule SelectoDBDuckDB.WriteCompiler do
                Enum.find(assignments, &(to_string(&1.field) == to_string(field))),
              true <- valid_ref?(relation) and valid_ref?(target_field),
              {:ok, tenant} <- foreign_key_guard_tenant(guard),
-             {:ok, parameter} <- parameter(value, offset) do
+             {:ok, parameter} <- parameter(value, offset),
+             :ok <- validate_guarded_decimal(value, field, metadata) do
+          # A Decimal guard must compare the original exact value, never the
+          # rounded/coerced assignment cast. Other values retain the original
+          # declared-type-only guard SQL (no inferred guard cast).
           guard_value =
-            cast_assignment(
-              parameter.text,
-              field,
-              [field_types: Map.get(metadata, :field_types, %{})],
-              parameter.params
-            )
+            if is_struct(value, Decimal) do
+              parameter.text
+            else
+              cast_assignment(
+                parameter.text,
+                field,
+                [field_types: Map.get(metadata, :field_types, %{})],
+                []
+              )
+            end
 
           case foreign_key_guard_text(relation, target_field, guard_value, value, tenant, offset) do
             {:ok, text, guard_params} ->
@@ -422,6 +430,62 @@ defmodule SelectoDBDuckDB.WriteCompiler do
       error ->
         error
     end
+  end
+
+  # The exact guard alone cannot prevent a destination cast from losing
+  # information (DOUBLE comparisons can coerce the Decimal too). Refuse these
+  # conversions before execution, only for Decimal values on guarded fields.
+  defp validate_guarded_decimal(%Decimal{} = value, field, metadata) do
+    type = fetch_field_type(Map.get(metadata, :field_types, %{}), field) |> duckdb_type()
+    {numerator, denominator} = decimal_ratio(value)
+
+    exact? =
+      case type do
+        "INTEGER" ->
+          denominator == 1 and numerator in -2_147_483_648..2_147_483_647
+
+        "BIGINT" ->
+          denominator == 1 and numerator in -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+
+        "BOOLEAN" ->
+          denominator == 1 and numerator in [0, 1]
+
+        "DOUBLE" ->
+          {float_numerator, float_denominator} = value |> Decimal.to_float() |> Float.ratio()
+          numerator * float_denominator == float_numerator * denominator
+
+        type when type in [nil, :decimal, "VARCHAR"] ->
+          true
+
+        _ ->
+          false
+      end
+
+    if exact? do
+      :ok
+    else
+      {:error,
+       Error.new(:invalid_value, "guarded Decimal is not exactly representable by the field type",
+         details: %{adapter: :duckdb, reason: :inexact_guarded_decimal, field: field, type: type}
+       )}
+    end
+  end
+
+  defp validate_guarded_decimal(_value, _field, _metadata), do: :ok
+
+  # parameter/2 has already checked that the normalized precision and scale
+  # fit DuckDB. Strip coefficient zeros once before constructing bounded powers.
+  defp decimal_ratio(%Decimal{coef: 0}), do: {0, 1}
+
+  defp decimal_ratio(%Decimal{sign: sign, coef: coefficient, exp: exponent}) do
+    digits = Integer.to_string(coefficient)
+    significant = String.trim_trailing(digits, "0")
+    exponent = exponent + byte_size(digits) - byte_size(significant)
+    numerator = sign * String.to_integer(significant)
+
+    if exponent < 0,
+      do: {numerator, Integer.pow(10, -exponent)},
+      else: {numerator * Integer.pow(10, exponent), 1}
   end
 
   defp foreign_key_guard_tenant(guard) do
