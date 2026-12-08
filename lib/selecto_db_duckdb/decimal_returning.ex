@@ -68,8 +68,16 @@ defmodule SelectoDBDuckDB.DecimalReturning do
         end
       end)
       |> case do
-        {:ok, rows, _memo} ->
-          {:ok, %{result | rows: Enum.reverse(rows), columns: Enum.take(columns, width)}}
+        {:ok, rows, memo} ->
+          columns = Enum.take(columns, width)
+
+          {:ok,
+           result
+           |> Map.merge(%{rows: Enum.reverse(rows), columns: columns})
+           |> Map.put(
+             :exact_decimals,
+             exact_decimals(columns, first_types(result.rows, width), memo)
+           )}
 
         error ->
           error
@@ -77,28 +85,50 @@ defmodule SelectoDBDuckDB.DecimalReturning do
     end
   end
 
+  defp first_types([row | _rows], width), do: row |> Enum.drop(width) |> Enum.take(width)
+  defp first_types([], _width), do: []
+
+  # Columns whose type (from `typeof`, the same in every row) is a scalar
+  # DECIMAL of width 10-18: column name => {width, scale}.
+  defp exact_decimals(columns, types, memo) do
+    columns
+    |> Enum.zip(types)
+    |> Enum.flat_map(fn {column, type} ->
+      case Map.get_lazy(memo, type, fn -> classify(type) end) do
+        {:fix, width, scale} -> if scalar_decimal?(type), do: [{column, {width, scale}}], else: []
+        _ -> []
+      end
+    end)
+    |> Map.new()
+  end
+
+  defp scalar_decimal?(type), do: not String.ends_with?(type, "]")
+
   @doc """
-  A graph result whose top-level width 10-18 DECIMAL values are Decimal
-  structs, for binding into child rows. Only for results of portable writes,
-  whose such values finish_returning/2 has made exact.
+  A graph result for binding into child rows: the values of the columns
+  finish_returning/2 typed as a scalar DECIMAL of width 10-18 (`exact`, its
+  `:exact_decimals`) become Decimal structs. Nothing else is converted.
   """
-  def bindable(%Selecto.Write.Result{rows: rows} = result) when is_list(rows) do
-    %{result | rows: Enum.map(rows, &bindable_row/1)}
+  def bindable(%Selecto.Write.Result{rows: rows} = result, exact)
+      when is_list(rows) and map_size(exact) > 0 do
+    %{result | rows: Enum.map(rows, &bindable_row(&1, exact))}
   end
 
-  def bindable(result), do: result
+  def bindable(result, _exact), do: result
 
-  defp bindable_row(row) when is_map(row),
-    do: Map.new(row, fn {k, v} -> {k, bindable_value(v)} end)
+  defp bindable_row(row, exact) when is_map(row) do
+    Map.new(row, fn {column, value} ->
+      case {Map.get(exact, column), value} do
+        {{width, scale}, {unscaled, width, scale}} when is_integer(unscaled) ->
+          {column, Decimal.new(if(unscaled < 0, do: -1, else: 1), abs(unscaled), -scale)}
 
-  defp bindable_row(row), do: row
-
-  defp bindable_value({unscaled, width, scale})
-       when is_integer(unscaled) and width in @narrow and is_integer(scale) and scale >= 0 do
-    Decimal.new(if(unscaled < 0, do: -1, else: 1), abs(unscaled), -scale)
+        _ ->
+          {column, value}
+      end
+    end)
   end
 
-  defp bindable_value(value), do: value
+  defp bindable_row(row, _exact), do: row
 
   defp rebuild_row([], [], [], memo, acc), do: {:ok, Enum.reverse(acc), memo}
 
@@ -132,12 +162,52 @@ defmodule SelectoDBDuckDB.DecimalReturning do
     end
   end
 
-  # A STRUCT, MAP or UNION whose type holds a width 10-18 DECIMAL. Truncation
-  # can only show as a `{integer, 10..18, integer}` tuple, so a value holding
-  # none (NULL, or only NULL decimals) is returned as it is.
+  # A STRUCT, MAP or UNION whose type holds a width 10-18 DECIMAL, walked by
+  # its type: any non-NULL value at such a DECIMAL's place is refused, and
+  # nothing else is looked at.
+  defp fix(value, {:walk, type}, _text) do
+    if risky?(type, value), do: {:error, :nested_decimal}, else: {:ok, value}
+  end
+
+  # Type text this module cannot parse: refuse any value holding something of
+  # a width 10-18 DECIMAL's shape. This refuses some values (a DATE in October
+  # to December, an INTERVAL of 10 to 18 days) that hold no DECIMAL at all.
   defp fix(value, :refuse, _text) do
     if suspect?(value), do: {:error, :nested_decimal}, else: {:ok, value}
   end
+
+  defp risky?(_type, nil), do: false
+  defp risky?({:decimal, width, _scale}, _value), do: width in @narrow
+  defp risky?(:other, _value), do: false
+  defp risky?(:unknown, value), do: suspect?(value)
+  defp risky?({:list, type}, value) when is_list(value), do: Enum.any?(value, &risky?(type, &1))
+
+  defp risky?({:struct, fields}, value)
+       when is_map(value) and map_size(value) == length(fields) do
+    Enum.any?(fields, fn {name, type} ->
+      case Map.fetch(value, name) do
+        {:ok, field} -> risky?(type, field)
+        :error -> true
+      end
+    end)
+  end
+
+  defp risky?({:map, key_type, value_type}, value) when is_list(value) do
+    Enum.any?(value, fn
+      {key, item} -> risky?(key_type, key) or risky?(value_type, item)
+      _entry -> true
+    end)
+  end
+
+  defp risky?({:union, members}, {tag, value}) when is_binary(tag) do
+    case List.keyfind(members, tag, 0) do
+      {^tag, type} -> risky?(type, value)
+      nil -> true
+    end
+  end
+
+  # The value does not have the shape its type gives it.
+  defp risky?(_type, _value), do: true
 
   defp suspect?({unscaled, width, scale})
        when is_integer(unscaled) and width in @narrow and is_integer(scale),
@@ -153,7 +223,8 @@ defmodule SelectoDBDuckDB.DecimalReturning do
 
   @doc false
   # :keep when the type holds no width 10-18 DECIMAL, {:fix, width, scale}
-  # for such a DECIMAL or a LIST/ARRAY of one, :refuse otherwise.
+  # for such a DECIMAL or a LIST/ARRAY of one, {:walk, parsed_type} for
+  # other types holding one, and :refuse when that type text does not parse.
   def classify(type) when is_binary(type) do
     case Regex.run(~r/\ADECIMAL\((\d+),(\d+)\)((?:\[\d*\])*)\z/, type) do
       [_, width, scale, _dims] ->
@@ -161,11 +232,151 @@ defmodule SelectoDBDuckDB.DecimalReturning do
         if width in @narrow, do: {:fix, width, String.to_integer(scale)}, else: :keep
 
       nil ->
-        if affected_type?(type), do: :refuse, else: :keep
+        with true <- affected_type?(type),
+             {:ok, parsed, ""} <- parse_type(type) do
+          {:walk, parsed}
+        else
+          false -> :keep
+          _ -> :refuse
+        end
     end
   end
 
   def classify(_type), do: :refuse
+
+  # DuckDB's type text, as `typeof` prints it, into {:decimal, w, s},
+  # {:list, t}, {:struct, [{name, t}]}, {:union, [{tag, t}]}, {:map, k, v},
+  # :other (a type that cannot hold a DECIMAL) or :unknown (text this parser
+  # does not know that mentions a DECIMAL).
+  defp parse_type("STRUCT(" <> rest), do: parse_fields(rest, :struct, [])
+  defp parse_type("UNION(" <> rest), do: parse_fields(rest, :union, [])
+
+  defp parse_type("MAP(" <> rest) do
+    with {:ok, key, ", " <> rest} <- parse_type(rest),
+         {:ok, value, ")" <> rest} <- parse_type(rest) do
+      parse_suffix({:map, key, value}, rest)
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_type("DECIMAL(" <> _ = text) do
+    case Regex.run(~r/\ADECIMAL\((\d+),(\d+)\)/, text) do
+      [match, width, scale] ->
+        parse_suffix(
+          {:decimal, String.to_integer(width), String.to_integer(scale)},
+          binary_part(text, byte_size(match), byte_size(text) - byte_size(match))
+        )
+
+      nil ->
+        :error
+    end
+  end
+
+  defp parse_type(text) do
+    case scan_other(text, 0, 0) do
+      {:ok, 0} ->
+        :error
+
+      {:ok, size} ->
+        <<base::binary-size(^size), rest::binary>> = text
+        parse_suffix(if(String.contains?(base, "DECIMAL"), do: :unknown, else: :other), rest)
+
+      :error ->
+        :error
+    end
+  end
+
+  # A type name such as `TIMESTAMP WITH TIME ZONE` or `ENUM('a', 'b')`: up to
+  # a `,`, `)` or `[` outside parentheses and quotes.
+  defp scan_other(text, size, depth) do
+    case text do
+      <<_::binary-size(^size)>> ->
+        if depth == 0, do: {:ok, size}, else: :error
+
+      <<_::binary-size(^size), c, _::binary>> when c in [?,, ?), ?[] and depth == 0 ->
+        {:ok, size}
+
+      <<_::binary-size(^size), ?(, _::binary>> ->
+        scan_other(text, size + 1, depth + 1)
+
+      <<_::binary-size(^size), ?), _::binary>> ->
+        scan_other(text, size + 1, depth - 1)
+
+      <<_::binary-size(^size), quote, _::binary>> when quote in [?', ?"] ->
+        case skip_quoted(text, size + 1, quote) do
+          {:ok, size} -> scan_other(text, size, depth)
+          :error -> :error
+        end
+
+      _ ->
+        scan_other(text, size + 1, depth)
+    end
+  end
+
+  # Past a quoted string whose quote is doubled inside it.
+  defp skip_quoted(text, size, quote) do
+    case text do
+      <<_::binary-size(^size), ^quote, ^quote, _::binary>> -> skip_quoted(text, size + 2, quote)
+      <<_::binary-size(^size), ^quote, _::binary>> -> {:ok, size + 1}
+      <<_::binary-size(^size), _, _::binary>> -> skip_quoted(text, size + 1, quote)
+      _ -> :error
+    end
+  end
+
+  defp parse_fields(text, kind, fields) do
+    with {:ok, name, " " <> rest} <- parse_name(text),
+         {:ok, type, rest} <- parse_type(rest) do
+      fields = [{name, type} | fields]
+
+      case rest do
+        ", " <> rest -> parse_fields(rest, kind, fields)
+        ")" <> rest -> parse_suffix({kind, Enum.reverse(fields)}, rest)
+        _ -> :error
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  # A field name: "quoted", with "" for a quote, or bare up to a space.
+  defp parse_name("\"" <> rest), do: unquote_name(rest, [])
+
+  defp parse_name(text) do
+    case :binary.split(text, " ") do
+      [name, rest] when name != "" ->
+        if String.contains?(name, ["(", ")", ",", "\"", "[", "]"]),
+          do: :error,
+          else: {:ok, name, " " <> rest}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp unquote_name("\"\"" <> rest, acc), do: unquote_name(rest, [?" | acc])
+
+  defp unquote_name("\"" <> rest, acc),
+    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
+
+  defp unquote_name(<<c, rest::binary>>, acc), do: unquote_name(rest, [c | acc])
+  defp unquote_name(<<>>, _acc), do: :error
+
+  # `[]` (LIST) and `[n]` (ARRAY) suffixes.
+  defp parse_suffix(type, "[" <> rest) do
+    case Regex.run(~r/\A\d*\]/, rest) do
+      [match] ->
+        parse_suffix(
+          {:list, type},
+          binary_part(rest, byte_size(match), byte_size(rest) - byte_size(match))
+        )
+
+      nil ->
+        :error
+    end
+  end
+
+  defp parse_suffix(type, rest), do: {:ok, type, rest}
 
   defp affected_type?(type) do
     ~r/DECIMAL\((\d+),\d+\)/

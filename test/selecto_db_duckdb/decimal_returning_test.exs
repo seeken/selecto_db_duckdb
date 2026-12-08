@@ -399,4 +399,154 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
     assert {:ok, %{rows: [%{"u" => _text}]}} = returning_u.(2)
     assert {:error, %Selecto.Write.Error{type: :unsupported_returning}} = returning_u.(3)
   end
+
+  # A DATE is {year, month, day} and an INTERVAL {months, days, micros}: in
+  # October to December, or of 10 to 18 days, they have a DECIMAL(10..18)'s
+  # shape. Only a column typed DECIMAL is ever converted.
+  test "a graph child binds a parent's returned date, timestamp and interval", %{connection: c} do
+    for {column, type, value, declared} <- [
+          {"d", "DATE", "DATE '2026-12-07'", nil},
+          {"d", "DATE", "DATE '2026-12-07'", :date},
+          {"d", "DATE", "DATE '2026-10-31'", :date},
+          {"ts", "TIMESTAMP", "TIMESTAMP '2026-12-07 10:11:12'", nil},
+          {"ts", "TIMESTAMP", "TIMESTAMP '2026-12-07 10:11:12'", :naive_datetime},
+          {"iv", "INTERVAL", "INTERVAL 12 DAY", nil},
+          {"iv", "INTERVAL", "INTERVAL 15 DAY", nil}
+        ] do
+      result = bind_child(c, column, type, value, type, declared)
+      assert {:ok, %{affected_rows: 2}} = result, "#{type} #{value} #{inspect(declared)}"
+
+      assert [[true]] =
+               rows(c, "SELECT par.#{column} = chi.v FROM par, chi"),
+             "#{type} #{value} #{inspect(declared)}"
+    end
+  end
+
+  test "a VARCHAR graph child never receives a date as a decimal", %{connection: c} do
+    # Binding a DATE into a VARCHAR field fails, as on the base adapter.
+    assert {:error, %Selecto.Write.Error{type: :execution_failed}} =
+             bind_child(c, "d", "DATE", "DATE '2026-12-07'", "VARCHAR", nil)
+
+    assert rows(c, "SELECT count(*) FROM chi") == [[0]]
+
+    # A returned narrow decimal reaches a VARCHAR child as its exact value.
+    assert {:ok, _} = bind_child(c, "k", "DECIMAL(12,2)", "21474836.48", "VARCHAR", nil)
+    assert rows(c, "SELECT v FROM chi") == [["21474836.48"]]
+  end
+
+  defp bind_child(c, column, type, value, child_type, declared) do
+    exec!(
+      c,
+      "CREATE OR REPLACE TABLE par (id INTEGER PRIMARY KEY, #{column} #{type}, name VARCHAR)"
+    )
+
+    exec!(c, "CREATE OR REPLACE TABLE chi (id INTEGER PRIMARY KEY, v #{child_type})")
+    exec!(c, "INSERT INTO par VALUES (1, #{value}, 'old')")
+    field = String.to_atom(column)
+
+    parent =
+      command(%{
+        operation: :update,
+        relation: "par",
+        predicate: {:eq, {:field, "id"}, {:literal, 1}},
+        assignments: literal([{"name", "new"}]),
+        returning: [field]
+      })
+
+    child =
+      command(%{
+        operation: :insert,
+        relation: "chi",
+        assignments: literal([{"id", 1}]),
+        returning: [:id],
+        metadata: if(declared, do: %{field_types: %{v: declared}}, else: %{})
+      })
+
+    {:ok, graph} =
+      Graph.new(
+        [
+          %Node{
+            id: "root",
+            path: [],
+            relation: "par",
+            strategy: :ordered,
+            rows: [%Row{id: "r", path: [], command: parent}]
+          },
+          %Node{
+            id: "kids",
+            path: ["kids"],
+            relation: "chi",
+            strategy: :ordered,
+            rows: [
+              %Row{
+                id: "0",
+                path: ["kids", 0],
+                command: child,
+                bindings: [
+                  %Binding{field: :v, from_node: "root", from_row: "r", from_field: field}
+                ]
+              }
+            ]
+          }
+        ],
+        {"root", "r"},
+        metadata: %{root_returning: [field]}
+      )
+
+    write(c, graph)
+  end
+
+  test "nested values are judged by their type, not their shape", %{connection: c} do
+    returned = fn type, value ->
+      exec!(c, "CREATE OR REPLACE TABLE nt (id INTEGER PRIMARY KEY, x #{type})")
+      exec!(c, "INSERT INTO nt VALUES (1, #{value})")
+
+      write(
+        c,
+        command(%{
+          operation: :update,
+          relation: "nt",
+          predicate: {:eq, {:field, "id"}, {:literal, 1}},
+          assignments: literal([{"id", 1}]),
+          returning: :all
+        })
+      )
+    end
+
+    # No DECIMAL value of width 10-18 in these: returned as they are.
+    for {type, value} <- [
+          {"STRUCT(d DATE, f DECIMAL(12,2))", "{'d': DATE '2026-12-07', 'f': NULL}"},
+          {"STRUCT(t TIMESTAMP, f DECIMAL(12,2))",
+           "{'t': TIMESTAMP '2026-12-07 10:00:00', 'f': NULL}"},
+          {"STRUCT(i INTERVAL, f DECIMAL(12,2))", "{'i': INTERVAL 15 DAY, 'f': NULL}"},
+          {"STRUCT(ds DATE[], f DECIMAL(12,2))", "{'ds': [DATE '2026-12-07'], 'f': NULL}"},
+          {"MAP(DATE, DECIMAL(12,2))", "MAP {DATE '2026-12-07': NULL}"},
+          {"UNION(n DECIMAL(12,2), d DATE)", "union_value(d := DATE '2026-12-07')"},
+          {~s|STRUCT("DECIMAL(12,2)" INTEGER, d DATE)|,
+           ~s|{'DECIMAL(12,2)': 1, 'd': DATE '2026-12-07'}|},
+          {~s|STRUCT("a, b)" DATE, "q""x" DECIMAL(12,2))|,
+           ~s|{'a, b)': DATE '2026-12-07', 'q"x': NULL}|},
+          {"STRUCT(e ENUM('DECIMAL(12,2)', 'b'), f DECIMAL(12,2))", "{'e': 'b', 'f': NULL}"},
+          {"STRUCT(w DECIMAL(19,2), s DECIMAL(9,2), f DECIMAL(12,2))",
+           "{'w': 21474836.48, 's': 1.25, 'f': NULL}"}
+        ] do
+      assert {:ok, %{rows: [%{"x" => x}]}} = returned.(type, value), type
+      assert x != nil
+    end
+
+    # A non-NULL DECIMAL of width 10-18 anywhere in them is refused.
+    for {type, value} <- [
+          {"STRUCT(d DATE, f DECIMAL(12,2))", "{'d': DATE '2026-02-07', 'f': 0}"},
+          {"MAP(DATE, DECIMAL(12,2))", "MAP {DATE '2026-02-07': 1.25}"},
+          {"MAP(DECIMAL(12,2), DATE)", "MAP {1.25: DATE '2026-02-07'}"},
+          {"UNION(n DECIMAL(12,2), d DATE)", "union_value(n := 21474836.48)"},
+          {~s|STRUCT("q""x" DECIMAL(12,2))[]|, ~s|[{'q"x': NULL}, {'q"x': 5}]|},
+          {"STRUCT(a STRUCT(b MAP(INTEGER, DECIMAL(18,4)[])))",
+           "{'a': {'b': MAP {1: [NULL, 1.5]}}}"}
+        ] do
+      assert {:error, %Selecto.Write.Error{type: :unsupported_returning}} =
+               returned.(type, value),
+             type
+    end
+  end
 end

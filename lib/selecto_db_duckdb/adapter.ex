@@ -405,10 +405,11 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
-  # Children bind returned values from `bindings`, where returned DECIMALs of
-  # width 10 to 18 (exact after DecimalReturning) are Decimal structs: the
-  # write compiler refuses such driver tuples because a read could have
-  # truncated them. `results` keeps the driver shape for the caller.
+  # Children bind returned values from `bindings`, where the values of
+  # columns DecimalReturning typed as a scalar DECIMAL of width 10 to 18
+  # (exact after its rebuild) are Decimal structs: the write compiler refuses
+  # such driver tuples because a read could have truncated them. `results`
+  # keeps the driver shape for the caller.
   defp execute_graph(connection, graph, opts) do
     graph.nodes
     |> Enum.reduce_while({:ok, %{}, %{}, 0, []}, fn node,
@@ -423,10 +424,12 @@ defmodule SelectoDBDuckDB.Adapter do
         next_bindings =
           Map.merge(
             bindings,
-            Map.new(node_results, fn {key, result} ->
-              {key, SelectoDBDuckDB.DecimalReturning.bindable(result)}
+            Map.new(node_results, fn {key, {result, exact}} ->
+              {key, SelectoDBDuckDB.DecimalReturning.bindable(result, exact)}
             end)
           )
+
+        node_results = Map.new(node_results, fn {key, {result, _exact}} -> {key, result} end)
 
         {:cont,
          {:ok, Map.merge(results, node_results), next_bindings, affected_rows + node_affected,
@@ -456,9 +459,14 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
+  # Row results are `{result, exact_decimals}`; see execute_graph/3.
   defp execute_graph_node(connection, node, opts) do
     with {:ok, row_results, affected_rows} <- execute_graph_rows(connection, node.rows, opts),
-         {:ok, cleanup} <- Materializer.delete_missing_command(node, row_results),
+         {:ok, cleanup} <-
+           Materializer.delete_missing_command(
+             node,
+             Map.new(row_results, fn {row_id, {result, _exact}} -> {row_id, result} end)
+           ),
          {:ok, cleanup_affected} <- execute_graph_cleanup(connection, cleanup, opts) do
       {:ok, row_results, affected_rows + cleanup_affected}
     end
@@ -466,9 +474,10 @@ defmodule SelectoDBDuckDB.Adapter do
 
   defp execute_graph_rows(connection, rows, opts) do
     Enum.reduce_while(rows, {:ok, %{}, 0}, fn row, {:ok, results, affected_rows} ->
-      case execute_write_command(connection, row.command, opts) do
-        {:ok, result} ->
-          {:cont, {:ok, Map.put(results, row.id, result), affected_rows + result.affected_rows}}
+      case run_write_command(connection, row.command, opts) do
+        {:ok, result, exact} ->
+          {:cont,
+           {:ok, Map.put(results, row.id, {result, exact}), affected_rows + result.affected_rows}}
 
         {:error, _} = error ->
           {:halt, error}
@@ -486,6 +495,13 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   defp execute_write_command(connection, command, opts) do
+    with {:ok, result, _exact} <- run_write_command(connection, command, opts),
+         do: {:ok, result}
+  end
+
+  # Also returns the columns DecimalReturning typed as a scalar DECIMAL of
+  # width 10 to 18, for graph bindings.
+  defp run_write_command(connection, command, opts) do
     with {:ok, statement} <- WriteCompiler.compile(command, opts),
          {:ok, query_result} <- execute_guarded_statement(connection, command, statement, opts),
          {:ok, affected_rows} <- enforce_cardinality(command, query_result) do
@@ -495,7 +511,7 @@ defmodule SelectoDBDuckDB.Adapter do
          affected_rows: affected_rows,
          rows: result_rows(command, query_result),
          metadata: %{dialect: :duckdb}
-       }}
+       }, Map.get(query_result, :exact_decimals, %{})}
     else
       {:error, %Error{} = error} -> {:error, error}
       {:error, reason} -> {:error, write_error(:execution_failed, reason)}
