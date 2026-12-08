@@ -323,7 +323,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
           raise ArgumentError, "invalid decimal value"
       end
 
-    parameter(decimal, offset)
+    parameter(normalize_zero(decimal), offset)
   rescue
     ArgumentError ->
       {:error,
@@ -331,6 +331,16 @@ defmodule SelectoDBDuckDB.WriteCompiler do
          details: %{adapter: :duckdb, reason: :parameter_unbindable}
        )}
   end
+
+  # Zero has no precision, so any exponent passes the precision check, but
+  # binding it writes every exponent digit as text (Decimal refuses past
+  # 6,178). Zeros whose exponent DuckDB cannot carry as a scale become plain
+  # zero, as zeros with smaller exponents already store. Constant time.
+  defp normalize_zero(%Decimal{sign: sign, coef: 0, exp: exponent})
+       when exponent > 0 or exponent < -38,
+       do: %Decimal{sign: sign, coef: 0, exp: 0}
+
+  defp normalize_zero(decimal), do: decimal
 
   # Linear in the input: each byte is looked at at most once from each end.
   defp trim_ascii_whitespace(value) do

@@ -199,6 +199,44 @@ defmodule SelectoDBDuckDB.DecimalRound5Test do
     end
   end
 
+  # Zero passes the precision check with any exponent, but binding it used to
+  # spell out every exponent digit and raise inside the transaction.
+  test "zero with any exponent on a decimal field stores zero" do
+    {:ok, c} = Adapter.connect(database: ":memory:")
+    on_exit(fn -> Adapter.disconnect(c) end)
+    sql!(c, "CREATE TABLE d(id INTEGER PRIMARY KEY, v DECIMAL(38,10))")
+
+    for value <- [
+          "0e100000",
+          "-0e5000000",
+          "0.000e5000000",
+          "0e-100000",
+          "0e" <> String.duplicate("9", 990),
+          "0e-" <> String.duplicate("9", 990),
+          "0e39",
+          "0e-39",
+          Decimal.new(1, 0, 100_000),
+          Decimal.new(-1, 0, -100_000)
+        ],
+        guarded <- [false, true] do
+      sql!(c, "DELETE FROM d")
+      cmd = command(value, guarded)
+      {elapsed, compiled} = :timer.tc(fn -> WriteCompiler.compile(cmd, []) end)
+      assert elapsed < 200_000
+      assert {:ok, %{params: [1, zero | _]}} = compiled
+      assert zero.coef == 0 and zero.exp == 0
+
+      unless guarded do
+        assert {:ok, _} = Adapter.execute_write_unsafe(c, cmd, [])
+        assert rows(c) == [[1, "0.0000000000"]]
+      end
+    end
+
+    # Zeros whose exponent is a DuckDB scale keep it, as before.
+    assert {:ok, %{params: [1, zero]}} = WriteCompiler.compile(command("0.000", false), [])
+    assert zero == Decimal.new("0.000")
+  end
+
   defp command(value, guarded) do
     metadata = %{field_types: %{id: :integer, v: :decimal}}
 
