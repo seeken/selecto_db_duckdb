@@ -16,7 +16,12 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   use `Decimal.from_float/1` (shortest round-trip digits), and trimmed text must
   be a complete plain decimal literal, optionally signed or exponentiated.
   Assignment and foreign-key guards use the same exact decimal. Decimal text
-  longer than 1,000 bytes after trimming is refused with `invalid_value`.
+  longer than 1,000 bytes after trimming ASCII whitespace (tab, newline,
+  vertical tab, form feed, carriage return, space) is refused with
+  `invalid_value`; the trim is a linear byte walk and the limit is checked
+  before the text is parsed. A zero whose exponent is positive or below -38
+  (for example `"0e100000"`) is written as plain zero, as smaller exponents
+  already were.
   Underscore text such as `1_000`, previously accepted by DuckDB, is now refused. NULL
   remains accepted, subject to database constraints and existing foreign-key
   guards. Driver decimal tuples of widths 1–9 and 19–38 normalize exactly,
@@ -27,14 +32,40 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   return `invalid_value` before execution.
 
 - Under a foreign-key guard, a Decimal value is now compared exactly for a
-  field of any declared type or none. A guarded Decimal that a declared
-  non-decimal type cannot hold exactly is refused with `invalid_value`,
-  including fractional or out-of-range integers, inexact DOUBLE values, and
-  BOOLEAN values other than 0 or 1. NULL on an untyped guarded field now reports
-  `cardinality_mismatch` where dc66610 reported `execution_failed`.
+  field of any declared type or none, according to the parent key column's
+  own type (the guard branches on `typeof` of the key, which DuckDB folds to
+  one branch):
+  - a VARCHAR key is compared as text with DuckDB's text of the Decimal,
+    which has no trailing fractional zeros, no exponent and no `+` sign
+    (Decimal `1.50` compares as `'1.5'`, `1E+2` as `'100'`). That is also the text a string or text field
+    stores, so string fields again compare text with text as dc66610 did, and
+    the stored text always equals a parent key. Keys spelled any other way
+    (`'1.50'`, `'+2'`, `'1E+2'`, `' 1.5'`) are refused for Decimal values,
+    whatever the field type. Non-numeric keys elsewhere in the parent table
+    no longer fail the statement.
+  - a DOUBLE or FLOAT key matches only a Decimal that is exactly a double,
+    compared as that double; any other Decimal (for example `0.1` or
+    `1.0000000000000001`) is refused with `cardinality_mismatch`.
+  - any other key type keeps the exact DECIMAL comparison. DuckDB's 38-digit
+    limit (see README) still fails the statement when a parent key cannot be
+    widened to the Decimal's scale.
+  A guarded Decimal that a declared non-decimal type cannot hold exactly is
+  refused with `invalid_value`, including fractional or out-of-range
+  integers, inexact DOUBLE values, and BOOLEAN values other than 0 or 1.
+  NULL under a guard on a field with no DuckDB type mapping (untyped, or a
+  type such as `:json`) now reports `cardinality_mismatch` where dc66610
+  reported `execution_failed`.
   Values needing more than 38 decimal places (for example the float 1.5e-38
   or text `"1e-39"` on a decimal/numeric field) are now refused with
   `invalid_value` where dc66610 stored 0.
+  Limits: the guard proves a parent key equal to the Decimal; what is stored
+  is the assignment cast to the child column. A field with no declared type
+  cannot be held to "stored equals compared", because the compiler does not
+  know the child column's type: an untyped field over an INTEGER column given
+  Decimal `1.5` matches parent `1.5` and stores `2`. Likewise a field declared
+  decimal/numeric over a column that is not DECIMAL stores that column's cast
+  of the value. Declare the field type that matches the column to get the
+  exactness checks above.
 
 - Normalize public read refusals to `%Selecto.Error{code, type, details}` and
   support opaque rollback reasons from the core transaction boundary. Native
