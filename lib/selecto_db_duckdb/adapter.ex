@@ -142,10 +142,10 @@ defmodule SelectoDBDuckDB.Adapter do
 
     # Decimal.normalize/1 applies the ambient precision context and can round
     # a valid 38-digit parameter before we even choose its SQL type.
-    {coefficient, exponent} = exact_decimal_parts(value.coef, value.exp)
+    {digits, exponent} = exact_decimal_shape(value.coef, value.exp)
 
     scale = max(-exponent, 0)
-    precision = max(String.length(Integer.to_string(coefficient)) + exponent, 0) + scale
+    precision = max(digits + exponent, 0) + scale
     precision = max(precision, 1)
 
     if precision > 38 or scale > 38 do
@@ -170,12 +170,14 @@ defmodule SelectoDBDuckDB.Adapter do
 
   def parameter_placeholder(index, _value), do: placeholder(index)
 
-  defp exact_decimal_parts(0, _exponent), do: {0, 0}
+  defp exact_decimal_shape(0, _exponent), do: {1, 0}
 
-  defp exact_decimal_parts(coefficient, exponent) when rem(coefficient, 10) == 0,
-    do: exact_decimal_parts(div(coefficient, 10), exponent + 1)
-
-  defp exact_decimal_parts(coefficient, exponent), do: {coefficient, exponent}
+  defp exact_decimal_shape(coefficient, exponent) do
+    digits = Integer.to_string(abs(coefficient))
+    significant = String.trim_trailing(digits, "0")
+    # One scan, rather than a big-integer division for each trailing zero.
+    {byte_size(significant), exponent + byte_size(digits) - byte_size(significant)}
+  end
 
   @impl true
   def quote_identifier(identifier) when is_binary(identifier) do

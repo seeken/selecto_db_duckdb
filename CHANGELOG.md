@@ -14,8 +14,9 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 - Normalize declared decimal inputs before binding: integers are exact, floats
   use `Decimal.from_float/1` (shortest round-trip digits), and trimmed text must
   be a complete plain decimal literal, optionally signed or exponentiated.
-  Assignment and foreign-key guards use the same exact decimal. Underscore
-  text such as `1_000`, previously accepted by DuckDB, is now refused. NULL
+  Assignment and foreign-key guards use the same exact decimal. Decimal text
+  longer than 1,000 bytes after trimming is refused with `invalid_value`.
+  Underscore text such as `1_000`, previously accepted by DuckDB, is now refused. NULL
   remains accepted, subject to database constraints and existing foreign-key
   guards. Driver decimal tuples of widths 1–9 and 19–38 normalize exactly,
   including returned parent keys bound into graph children. Widths 10–18

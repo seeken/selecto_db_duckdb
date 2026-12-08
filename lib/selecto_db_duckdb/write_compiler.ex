@@ -289,6 +289,10 @@ defmodule SelectoDBDuckDB.WriteCompiler do
           value
 
         is_integer(value) ->
+          if abs(value) >= 100_000_000_000_000_000_000_000_000_000_000_000_000 do
+            raise ArgumentError, "decimal integer exceeds supported precision"
+          end
+
           Decimal.new(value)
 
         is_float(value) ->
@@ -297,9 +301,15 @@ defmodule SelectoDBDuckDB.WriteCompiler do
         is_binary(value) ->
           # ASCII whitespace only; the complete trimmed input must be a plain
           # decimal literal. Decimal's parser also accepts spellings we refuse.
+          literal = Regex.replace(~r/\A[\x09-\x0D\x20]+|[\x09-\x0D\x20]+\z/, value, "")
+
+          if byte_size(literal) > 1_000 do
+            raise ArgumentError, "decimal literal exceeds 1000 bytes"
+          end
+
           case Regex.run(
-                 ~r/\A[\x09-\x0D\x20]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)[\x09-\x0D\x20]*\z/,
-                 value,
+                 ~r/\A([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\z/,
+                 literal,
                  capture: :all_but_first
                ) do
             [literal] -> Decimal.new(literal, max_digits: :infinity, max_exponent: :infinity)
