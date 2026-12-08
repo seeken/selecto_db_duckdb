@@ -11,7 +11,8 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   without that rounding; its declared scale controls any final rounding.
   Decimal parameters outside DuckDB's supported precision return a typed error.
 
-- Normalize declared decimal inputs before binding: integers are exact, floats
+- Normalize declared decimal/numeric inputs (`:decimal`, `"decimal"`, `:numeric`,
+  `"numeric"`) before binding: integers are exact, floats
   use `Decimal.from_float/1` (shortest round-trip digits), and trimmed text must
   be a complete plain decimal literal, optionally signed or exponentiated.
   Assignment and foreign-key guards use the same exact decimal. Decimal text

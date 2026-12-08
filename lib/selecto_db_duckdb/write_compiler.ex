@@ -626,7 +626,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp duckdb_type(type) when type in [:integer, "integer"], do: "INTEGER"
   defp duckdb_type(type) when type in [:bigint, "bigint"], do: "BIGINT"
   defp duckdb_type(type) when type in [:float, "float"], do: "DOUBLE"
-  defp duckdb_type(type) when type in [:decimal, "decimal"], do: :decimal
+  defp duckdb_type(type) when type in [:decimal, "decimal", :numeric, "numeric"], do: :decimal
   defp duckdb_type(type) when type in [:string, "string", :text, "text"], do: "VARCHAR"
   defp duckdb_type(type) when type in [:boolean, "boolean"], do: "BOOLEAN"
   defp duckdb_type(type) when type in [:date, "date"], do: "DATE"
