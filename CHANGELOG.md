@@ -4,6 +4,25 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Return DECIMAL values of width 10 to 18 exactly from portable writes
+  (inserts, updates, upserts, deletes, batches and graphs, including
+  `RETURNING *`). Duckdbex 0.3.21 keeps only the low 32 bits of such a value,
+  so earlier versions returned a wrong value whenever its unscaled integer was
+  outside -2^31..2^31-1. Two writes depended on those values:
+  - A guarded write whose key is such a DECIMAL re-read the written row by the
+    truncated key. It refused an in-scope write when no row had the truncated
+    key, and accepted a write that moved its row out of the trusted scope when
+    another in-scope row had it. Guarded writes now re-read by the exact key.
+  - A graph child bound its parent's truncated key: a child field with no
+    declared type stored the wrong key, and a field declared decimal was
+    refused with `invalid_value`. Children now bind the exact key.
+
+  A returned STRUCT, MAP or UNION column whose value holds a non-NULL DECIMAL
+  of width 10 to 18 is refused with `unsupported_returning` and the write
+  rolled back. Reads keep
+  the driver's limit; see "DECIMAL widths 10 to 18" in the README for it and
+  its workarounds.
+
 - Preserve exact decimal values in inserts, updates, upserts, batches and nested
   writes, including foreign-key guards. Earlier versions rounded decimal
   assignments to three places before writing them to the column, and could
@@ -24,10 +43,11 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   already were.
   Underscore text such as `1_000`, previously accepted by DuckDB, is now refused. NULL
   remains accepted, subject to database constraints and existing foreign-key
-  guards. Driver decimal tuples of widths 1–9 and 19–38 normalize exactly,
-  including returned parent keys bound into graph children. Widths 10–18
-  return `invalid_value` because the driver truncates them; pass the value
-  itself or declare the key with at least 19 digits. Malformed decimal tuples,
+  guards. Driver decimal tuples of widths 1–9 and 19–38 normalize exactly.
+  Widths 10–18 passed as values return `invalid_value` because the driver
+  truncates them; pass the value itself or declare the key with at least 19
+  digits. Returned parent keys bound into graph children are exact at every
+  width (see above). Malformed decimal tuples,
   booleans, other nonnumeric values, nonfinite numbers and unsupported precision
   return `invalid_value` before execution.
 

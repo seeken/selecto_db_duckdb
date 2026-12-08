@@ -61,6 +61,32 @@ selecto =
   prepared path cannot bind its parameters safely; graphs use one ordered
   transaction instead.
 
+## DECIMAL widths 10 to 18
+
+Duckdbex 0.3.21, the DuckDB driver, returns a DECIMAL of width 10 to 18 with
+only the low 32 bits of its unscaled integer. A read of such a value is wrong
+whenever its unscaled integer is outside -2^31..2^31-1: a `DECIMAL(12,2)`
+holding 99999999.99 reads as 14100654.07, and one holding 21474836.48 reads as
+-21474836.48. This holds on every read path, including `min`/`max`, `CASE`,
+`UNION`, lists and hand-written `RETURNING` passed to `execute/4`. `sum`
+(a `DECIMAL(38,s)`) and widths 1 to 9 and 19 to 38 are exact. This adapter
+does not repair reads. To read such values exactly, cast them in the query
+(`CAST(col AS DECIMAL(38,s))` or `CAST(col AS VARCHAR)`), or declare the
+columns with a width of 19 or more.
+
+Portable writes (`execute_write/3`, `execute_write_unsafe/3`) return these
+widths exactly: inserts, updates, upserts, deletes, batches and graphs,
+named `RETURNING` columns and `RETURNING *`. Each returned column is returned
+together with DuckDB's text of it, and the adapter rebuilds the value from that
+text. A returned STRUCT, MAP or UNION column whose value holds a non-NULL DECIMAL
+of width 10 to 18 (of any size) is refused with `:unsupported_returning` and
+the write is rolled back; leave it out of `RETURNING` or widen the DECIMAL.
+NULL values, and values whose DECIMALs are NULL, are returned. A guarded write re-reads the written
+rows by their exact key, and a graph child binds its parent's exact returned
+key. A driver tuple of width 10 to 18 passed as the value of a field declared
+decimal is still refused with `:invalid_value`, since the adapter cannot tell
+whether it was truncated.
+
 ## Governed writes
 
 Applications write through `SelectoUpdato`, which validates every command,
