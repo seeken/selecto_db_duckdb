@@ -61,6 +61,42 @@ selecto =
   prepared path cannot bind its parameters safely; graphs use one ordered
   transaction instead.
 
+## First query downloads DuckDB extensions
+
+The DuckDB library that Duckdbex builds (DuckDB 1.4.4 with Duckdbex 0.3.21)
+links no extensions statically. DuckDB installs and loads a known extension the
+first time a statement needs one. Almost every statement needs
+`core_functions`, including the adapter's own connection check
+(`current_setting('default_collation')`). `CURRENT_DATE`, which Selecto's
+database clock sample reads, and time zone work need `icu`. On a machine where
+these are not cached, the first statements that need them download them from
+`extensions.duckdb.org`: about 63 MB for the two, measured in a fresh container.
+This needs network access and can take from several seconds to over a minute.
+Without network access the statement fails with an "Extension Autoloading
+Error".
+
+DuckDB caches installed extensions in its extension directory, by default
+`~/.duckdb/extensions/<duckdb version>/<platform>/`. Later runs load them from
+there.
+
+For an offline machine or a container image, install the extensions at build
+time with the same Duckdbex (so the same DuckDB version and platform) that the
+application uses, as the user that runs it:
+
+```elixir
+{:ok, db} = Duckdbex.open()
+{:ok, conn} = Duckdbex.connection(db)
+{:ok, _} = Duckdbex.query(conn, "INSTALL core_functions")
+{:ok, _} = Duckdbex.query(conn, "INSTALL icu")
+```
+
+A different directory can be chosen with a `Duckdbex.Config` passed through the
+adapter's `:config` option, for example
+`config: %Duckdbex.Config{extension_directory: "/opt/duckdb/extensions"}`. Run
+the `INSTALL` statements with the same directory. A DuckDB CLI or another
+client does not help here: it may be a different DuckDB version, and most
+builds link these extensions statically, so they install nothing.
+
 ## DECIMAL widths 10 to 18
 
 Duckdbex 0.3.21, the DuckDB driver, returns a DECIMAL of width 10 to 18 with
