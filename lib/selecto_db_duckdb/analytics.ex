@@ -1,7 +1,8 @@
 defmodule SelectoDBDuckDB.Analytics do
   @moduledoc """
   DuckDB analytical SQL fragments: `QUALIFY`, `ASOF JOIN`,
-  `USING SAMPLE ... REPEATABLE`, `approx_quantile` and `histogram`.
+  `USING SAMPLE ... REPEATABLE`, `TABLESAMPLE ... REPEATABLE`,
+  `approx_quantile` and `histogram`.
 
   Each function renders adapter-generated SQL from validated arguments.
   Names are quoted with `SelectoDBDuckDB.Adapter.quote_identifier/1`
@@ -28,7 +29,7 @@ defmodule SelectoDBDuckDB.Analytics do
   DECIMAL columns) come back exact.
   """
 
-  alias SelectoDBDuckDB.Adapter
+  alias SelectoDBDuckDB.{Adapter, Sampling}
 
   @doc """
   `QUALIFY row_number() OVER (PARTITION BY ... ORDER BY ...) <= n`: the
@@ -119,44 +120,37 @@ defmodule SelectoDBDuckDB.Analytics do
 
   `method` is `:bernoulli`, `:system` or `:reservoir`; `size` is
   `{number, :percent}` (0 to 100) or, for `:reservoir` only,
-  `{count, :rows}`. With `seed:` (a non-negative integer) DuckDB draws the
-  same sample on every run whose scan is repeatable (as on a single
-  thread).
+  `{count, :rows}`. With `seed:` (an integer from 0 to 2,147,483,647)
+  DuckDB draws the same sample on every run whose scan is repeatable (see
+  `SelectoDBDuckDB.Sampling` for which samples repeat across threads).
   """
-  def sample(method, size, opts \\ [])
+  def sample(method, size, opts \\ []),
+    do: Sampling.using_sample(sample_options(method, size, opts))
 
-  def sample(method, size, opts) when method in [:bernoulli, :system, :reservoir] do
+  @doc """
+  `TABLESAMPLE method(size) REPEATABLE (seed)`, with the arguments of
+  `sample/3`. It follows a table reference (or an aliased subquery) and
+  samples that relation alone, before joins and `WHERE`.
+  """
+  def tablesample(method, size, opts \\ []),
+    do: Sampling.tablesample(sample_options(method, size, opts))
+
+  defp sample_options(method, size, opts) do
     size =
       case size do
-        {value, :percent} when is_number(value) and value >= 0 and value <= 100 ->
-          number(value) <> " PERCENT"
+        {value, :percent} ->
+          [percent: value]
 
-        {count, :rows} when is_integer(count) and count >= 0 and method == :reservoir ->
-          Integer.to_string(count) <> " ROWS"
+        {count, :rows} ->
+          [rows: count]
 
         other ->
           raise ArgumentError,
-                "sample size must be {0..100, :percent}, or {n, :rows} for :reservoir, " <>
-                  "got #{inspect(other)}"
+                "sample size must be {n, :percent} or {n, :rows}, got #{inspect(other)}"
       end
 
-    seed =
-      case Keyword.get(opts, :seed) do
-        nil ->
-          ""
-
-        seed when is_integer(seed) and seed >= 0 ->
-          " REPEATABLE (" <> Integer.to_string(seed) <> ")"
-
-        other ->
-          raise ArgumentError, "sample seed must be a non-negative integer, got #{inspect(other)}"
-      end
-
-    "USING SAMPLE " <> Atom.to_string(method) <> "(" <> size <> ")" <> seed
+    [method: method, seed: Keyword.get(opts, :seed)] ++ size
   end
-
-  def sample(method, _size, _opts),
-    do: raise(ArgumentError, "unsupported sample method #{inspect(method)}")
 
   @doc """
   `approx_quantile(column, q)` for a quantile in 0..1, or a list of them

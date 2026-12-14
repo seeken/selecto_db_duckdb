@@ -24,6 +24,17 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 - Add `SelectoDBDuckDB.Analytics`: `QUALIFY`, `ASOF JOIN`,
   `USING SAMPLE ... REPEATABLE`, `approx_quantile` and `histogram`
   fragments.
+- Add `SelectoDBDuckDB.Sampling`: canonical, strictly validated sampling
+  options (`bernoulli` / `system` / `reservoir`, percent or rows, seed)
+  rendered as DuckDB's `TABLESAMPLE` or `USING SAMPLE ... REPEATABLE (seed)`,
+  plus `Analytics.tablesample/3`. Seeds are now limited to DuckDB's
+  0..2,147,483,647: `Analytics.sample/3` used to render larger seeds, which
+  DuckDB refused with a parser error.
+- Add `SelectoDBDuckDB.Provenance`: an opt-in statistical provenance
+  envelope (sample size, NULL / NaN / ±Infinity counts, estimator,
+  sampling, precision mode, rounding policy, parallel determinism). It
+  also adds bit-reproducible aggregate guards: ordered aggregates, DECIMAL
+  accumulation and a `SET threads` guard.
 
 - Return DECIMAL values of width 10 to 18 exactly from portable writes
   (inserts, updates, upserts, deletes, batches and graphs, including

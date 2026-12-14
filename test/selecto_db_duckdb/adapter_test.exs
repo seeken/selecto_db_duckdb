@@ -97,6 +97,9 @@ defmodule SelectoDBDuckDB.AdapterTest do
   test "duckdb adapter reports rollup and stream support" do
     assert SelectoDBDuckDB.Adapter.supports?(:rollup)
     assert SelectoDBDuckDB.Adapter.supports?(:stream)
+    assert SelectoDBDuckDB.Adapter.supports?(:tablesample)
+    assert SelectoDBDuckDB.Adapter.supports?(:repeatable_sample)
+    assert SelectoDBDuckDB.Adapter.supports?(:statistical_provenance)
     assert function_exported?(SelectoDBDuckDB.Adapter, :stream, 4)
   end
 

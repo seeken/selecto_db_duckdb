@@ -1,0 +1,31 @@
+# Repeatable developer tasks for selecto_db_duckdb. Every test runs against
+# in-memory DuckDB (`:memory:`); no server database is involved.
+
+[tools]
+erlang = "29.1.3"
+elixir = "1.20.4-otp-29"
+
+[tasks.deps]
+description = "Fetch Mix dependencies"
+run = "mix deps.get"
+
+[tasks.test]
+description = "Run the ExUnit suite against in-memory DuckDB"
+run = "mix test"
+
+[tasks."test:reproducibility"]
+description = "Run the TABLESAMPLE / provenance / float-determinism tests"
+run = "mix test test/selecto_db_duckdb/sampling_test.exs test/selecto_db_duckdb/provenance_test.exs"
+
+[tasks."compile:strict"]
+description = "Compile with warnings treated as errors"
+run = "mix compile --warnings-as-errors --force"
+
+[tasks."format:check"]
+description = "Verify mix format is clean"
+run = "mix format --check-formatted"
+
+[tasks.check]
+description = "Strict compile, format check and the full test suite"
+depends = ["compile:strict", "format:check"]
+run = "mix test"

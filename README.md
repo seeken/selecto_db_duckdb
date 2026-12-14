@@ -216,10 +216,10 @@ it:
 - `qualify_top_n/1` and `qualify/4`: `QUALIFY row_number() OVER (...) <= n`
   and other ranking or counting windows.
 - `asof_join/3`: `ASOF [LEFT] JOIN ... ON <equalities> AND <inequality>`.
-- `sample/3`: `USING SAMPLE bernoulli(10 PERCENT) REPEATABLE (42)`
-  (`:bernoulli`, `:system`, or `:reservoir` with `{n, :rows}`). DuckDB
-  repeats a seeded sample only when the scan itself is repeatable, as on a
-  single thread.
+- `sample/3` and `tablesample/3`: `USING SAMPLE bernoulli(10 PERCENT)
+  REPEATABLE (42)` and `TABLESAMPLE ...` (`:bernoulli`, `:system`, or
+  `:reservoir` with `{n, :rows}`), validated by `SelectoDBDuckDB.Sampling`
+  (below).
 - `approx_quantile/2` and `histogram/1`.
 
 ```elixir
@@ -237,6 +237,78 @@ Their results go through the ordinary read path, so `histogram` keys and the
 list form of `approx_quantile` over a DECIMAL come back as exact `Decimal`
 values. A scalar `approx_quantile` of a DECIMAL is an approximate BIGINT in
 DuckDB.
+
+## Repeatable sampling and statistical provenance
+
+`SelectoDBDuckDB.Sampling` validates canonical sampling options and renders
+DuckDB's native `TABLESAMPLE` or `USING SAMPLE` clause:
+
+```elixir
+alias SelectoDBDuckDB.{Provenance, Sampling}
+
+Sampling.tablesample(method: :bernoulli, percent: 10, seed: 42)
+#=> "TABLESAMPLE bernoulli(10 PERCENT) REPEATABLE (42)"
+
+Sampling.using_sample(%{"method" => "system", "percent" => 5, "seed" => 7})
+#=> "USING SAMPLE system(5 PERCENT) REPEATABLE (7)"
+
+"SELECT avg(v) FROM " <> Sampling.relation("readings", method: :reservoir, rows: 1_000, seed: 1)
+```
+
+The options are `:method` (`:bernoulli`, `:system` or `:reservoir`),
+exactly one of `:percent` (0 to 100) and `:rows` (0 to 1,000,000,000,
+reservoir only), and an optional `:seed` (an integer from 0 to 2,147,483,647,
+the range DuckDB parses). `repeatable: true` requires a seed. Unknown keys,
+string numbers, float seeds, out-of-range values and unknown methods are
+refused with a `Selecto.Error` validation error (`details.reason` is
+`:invalid_percent`, `:invalid_seed`, `:invalid_method`, ...) before any SQL
+is built. `TABLESAMPLE` samples one table reference (or aliased subquery)
+before joins and `WHERE`; `USING SAMPLE` samples the whole `FROM` clause.
+
+Measured on DuckDB 1.4.4 with 600,000 to 3,000,000 rows, a seeded
+`bernoulli` or `reservoir` sample drew the same rows on every run at 1, 4
+and 8 threads. A seeded `system` sample drew different row groups from run
+to run on more than one thread, and the same ones at `SET threads = 1`.
+DuckDB documents seeds as repeatable only on a single thread, so
+`Sampling.determinism/2` calls the first case `:observed` and only the
+single-threaded one `:guaranteed`.
+
+`SelectoDBDuckDB.Provenance.collect/4` measures one column and returns an
+opt-in provenance envelope with `sample_size` (finite, non-NULL values),
+`null_count`, `non_finite_count` with separate `nan`, `positive_infinity`
+and `negative_infinity` counts, `estimator` (`:sample_n_minus_1` or
+`:population_n`) with `degrees_of_freedom`, `sampling` (method, size,
+seed, `repeatable`), `precision_mode`, `rounding_policy`,
+`parallel_determinism`, the requested `statistics` and the statement that
+ran. `Provenance.build/1` builds the same envelope from counts measured
+elsewhere.
+
+```elixir
+{:ok, p} =
+  Provenance.collect(conn, "readings", "value",
+    sample: [method: :bernoulli, percent: 10, seed: 42],
+    precision_mode: :ordered, order_by: ["id"],
+    threads: 1, require_bit_reproducible: true)
+```
+
+In parallel, DuckDB adds DOUBLE partial sums in an order that changes from
+run to run, so `sum`, `avg`, `var_samp` and `stddev_samp` can differ in
+their last bits. Three opt-in guards make them bit-reproducible:
+
+- `precision_mode: :ordered` with a total `order_by` uses ordered
+  aggregates (`sum(x ORDER BY id)`). At any thread count the result equals
+  a left-to-right IEEE 754 sum in that order.
+- `precision_mode: :decimal` sums `CAST(x AS DECIMAL(38, s))` exactly and
+  divides by `n` in `Decimal` (`:significant_digits`, default 34;
+  `:rounding`, default `:half_even`). DOUBLE inputs are rounded half away
+  from zero to `:decimal_scale` places (default 10). This mode offers sum
+  and mean only.
+- `threads: 1` runs the statement under `Provenance.with_threads/3`
+  (`SET threads = 1`, restored afterwards). `threads` applies to the whole
+  database instance, not only to one connection.
+
+`require_bit_reproducible: true` refuses before running unless both the
+aggregates and the sample are guaranteed to repeat.
 
 ## Governed writes
 
