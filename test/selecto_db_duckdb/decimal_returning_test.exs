@@ -2,8 +2,9 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
   use ExUnit.Case, async: false
 
   # Duckdbex 0.3.21 keeps only the low 32 bits of a DECIMAL whose width is
-  # 10 to 18. Portable writes return such RETURNING values exactly; reads keep
-  # the driver's value (README, "DECIMAL widths 10 to 18").
+  # 10 to 18. Portable writes return such RETURNING values exactly; reads
+  # return every DECIMAL exactly as a Decimal (README, "DECIMAL widths 10 to
+  # 18").
 
   alias SelectoDBDuckDB.Adapter
   alias Selecto.Write.{Batch, Command, Graph}
@@ -52,39 +53,33 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
     assert Duckdbex.fetch_all(ref) == [[{-2_147_483_648, 12, 2}]]
   end
 
-  # README "DECIMAL widths 10 to 18": reads return the driver's value. If
-  # this test changes, change the README with it.
-  test "reads of widths 10 to 18 keep the driver's limit", %{connection: c} do
-    # 99999999.99 reads as 14100654.07; 21474836.48 as -21474836.48.
+  # README "DECIMAL widths 10 to 18": reads return every DECIMAL exactly,
+  # as a Decimal. If this test changes, change the README with it.
+  test "reads of widths 10 to 18 are exact Decimals", %{connection: c} do
+    d = &Decimal.new/1
+
     assert rows(c, "SELECT a FROM dr WHERE id IN (1, 3) ORDER BY id") ==
-             [[{-2_147_483_648, 12, 2}], [{1_410_065_407, 12, 2}]]
+             [[d.("21474836.48")], [d.("99999999.99")]]
 
     assert rows(c, "SELECT max(a), min(b) FROM dr") ==
-             [[{1_410_065_407, 12, 2}, {1_486_618_625, 18, 4}]]
+             [[d.("99999999.99"), d.("-99999999999999.9999")]]
 
     assert rows(c, "SELECT CASE WHEN id = 1 THEN a END FROM dr WHERE id = 1") ==
-             [[{-2_147_483_648, 12, 2}]]
+             [[d.("21474836.48")]]
 
     assert rows(c, "SELECT a FROM dr WHERE id = 1 UNION ALL SELECT a FROM dr WHERE id = 3") ==
-             [[{-2_147_483_648, 12, 2}], [{1_410_065_407, 12, 2}]]
+             [[d.("21474836.48")], [d.("99999999.99")]]
 
-    assert rows(c, "SELECT l FROM dr WHERE id = 1") == [[[{-2_147_483_648, 12, 2}, nil]]]
-
-    assert rows(c, "UPDATE dr SET c = c WHERE id = 3 RETURNING a") == [[{1_410_065_407, 12, 2}]]
-
-    # Values whose unscaled integer fits in 32 bits are exact.
-    assert rows(c, "SELECT b FROM dr WHERE id = 3") == [[{52_500, 18, 4}]]
-
-    # sum is a DECIMAL(38,s), widths 1-9 and 19-38 are exact.
-    assert [[{{lower, upper}, 38, 2}]] = rows(c, "SELECT sum(a) FROM dr")
-    assert upper * 18_446_744_073_709_551_616 + lower == -987_852_516_352
+    assert rows(c, "SELECT l FROM dr WHERE id = 1") == [[[d.("21474836.48"), nil]]]
+    assert rows(c, "SELECT b FROM dr WHERE id = 3") == [[d.("5.2500")]]
+    assert rows(c, "SELECT sum(a) FROM dr") == [[d.("-9878525163.52")]]
 
     assert rows(c, "SELECT c, d FROM dr WHERE id = 1") ==
-             [[{123_456_789, 9, 2}, {{2_147_483_648, 0}, 20, 2}]]
+             [[d.("1234567.89"), d.("21474836.48")]]
 
-    # The workaround: cast in the query.
-    assert rows(c, "SELECT CAST(a AS DECIMAL(38,2)), CAST(a AS VARCHAR) FROM dr WHERE id = 3") ==
-             [[{{9_999_999_999, 0}, 38, 2}, "99999999.99"]]
+    # Hand-written DML RETURNING passed to execute/4 is not a read: it keeps
+    # the driver's value. Portable writes return it exactly (below).
+    assert rows(c, "UPDATE dr SET c = c WHERE id = 3 RETURNING a") == [[{1_410_065_407, 12, 2}]]
   end
 
   test "RETURNING * and named columns return widths 10 to 18 exactly", %{connection: c} do

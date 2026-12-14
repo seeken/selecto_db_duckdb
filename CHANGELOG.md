@@ -4,6 +4,27 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Fix reads of DECIMAL widths 10 to 18, which Duckdbex 0.3.21 silently
+  truncated to the low 32 bits of their unscaled integer on every read path
+  (a `DECIMAL(12,2)` holding 99999999.99 read as 14100654.07). Each query is
+  bound with `DESCRIBE` first, and one returning such a DECIMAL (at any depth
+  of LIST, ARRAY, STRUCT, MAP or UNION) runs inside an exact widening
+  projection. Reads now return every DECIMAL, at every width, as an exact
+  `Decimal` with the column's scale, decided by the column's type.
+  **Breaking:** reads used to return the driver's `{unscaled, width, scale}`
+  tuples. Statements other than queries (including hand-written DML
+  `RETURNING`) are unchanged; portable writes keep returning their exact
+  driver-shaped tuples.
+- Add streaming: `stream/4` (used by `Selecto.execute_stream/2`) reads a
+  query lazily over Duckdbex result chunks, with exact DECIMALs;
+  `supports?(:stream)` is now true.
+- Add `SelectoDBDuckDB.Files`: governed `read_parquet`, `read_csv` and
+  `COPY ... TO` (Parquet or CSV) confined to a root directory, with
+  allowlisted options.
+- Add `SelectoDBDuckDB.Analytics`: `QUALIFY`, `ASOF JOIN`,
+  `USING SAMPLE ... REPEATABLE`, `approx_quantile` and `histogram`
+  fragments.
+
 - Return DECIMAL values of width 10 to 18 exactly from portable writes
   (inserts, updates, upserts, deletes, batches and graphs, including
   `RETURNING *`). Duckdbex 0.3.21 keeps only the low 32 bits of such a value,
@@ -22,8 +43,7 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   A returned STRUCT, MAP or UNION column is checked by its type: one that
   holds a non-NULL DECIMAL of width 10 to 18 is refused with
   `unsupported_returning` and the write rolled back; NULL DECIMALs, dates and
-  intervals in it are returned. Reads keep the driver's limit; see "DECIMAL
-  widths 10 to 18" in the README for it and its workarounds.
+  intervals in it are returned. Reads are exact too (above).
 
 - Preserve exact decimal values in inserts, updates, upserts, batches and nested
   writes, including foreign-key guards. Earlier versions rounded decimal

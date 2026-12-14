@@ -53,7 +53,9 @@ selecto =
   combining a maximum-width whole value with a higher-scale operand can overflow
   a common decimal type. Exact transport does not promise arbitrary precision.
 - Identifier quoting uses double quotes.
-- Streaming is not currently supported.
+- Streaming is supported: `stream/4` (and so `Selecto.execute_stream/2`)
+  reads a query's rows lazily, one DuckDB result chunk at a time (see
+  "Streaming").
 - Includes adapter callbacks for `execute_raw/3`, `validate_connection/1`,
   `connection_info/1`, and `transaction/3`.
 - Implements portable flat writes, arbitrary `RETURNING`, atomic batches, and
@@ -100,15 +102,33 @@ builds link these extensions statically, so they install nothing.
 ## DECIMAL widths 10 to 18
 
 Duckdbex 0.3.21, the DuckDB driver, returns a DECIMAL of width 10 to 18 with
-only the low 32 bits of its unscaled integer. A read of such a value is wrong
-whenever its unscaled integer is outside -2^31..2^31-1: a `DECIMAL(12,2)`
-holding 99999999.99 reads as 14100654.07, and one holding 21474836.48 reads as
--21474836.48. This holds on every read path, including `min`/`max`, `CASE`,
-`UNION`, lists and hand-written `RETURNING` passed to `execute/4`. `sum`
-(a `DECIMAL(38,s)`) and widths 1 to 9 and 19 to 38 are exact. This adapter
-does not repair reads. To read such values exactly, cast them in the query
-(`CAST(col AS DECIMAL(38,s))` or `CAST(col AS VARCHAR)`), or declare the
-columns with a width of 19 or more.
+only the low 32 bits of its unscaled integer: a `DECIMAL(12,2)` holding
+99999999.99 comes back from the driver as 14100654.07, and one holding
+21474836.48 as -21474836.48. Duckdbex 0.7 decodes these widths exactly but
+also moves to DuckDB 2.0; this adapter repairs the values itself.
+
+Reads return every DECIMAL exactly, as a `Decimal` with the column's scale
+(`Decimal.new("0.0000")` for a `DECIMAL(10,4)` zero), at every width from 1
+to 38. This covers every read through `execute/4`, `execute_raw/3`,
+`stream/4` and Selecto: plain columns, aggregates (`sum`, `min`, `max`,
+`arg_max`, `list`, `histogram`, ...), expressions, `CASE`, joins, CTEs,
+subqueries, set operations, `PIVOT`, and DECIMALs inside LIST, ARRAY,
+STRUCT, MAP and UNION values. Before a query runs, the adapter binds it with
+`DESCRIBE`, which does not execute it, to learn each result column's type.
+A query with no DECIMAL of width 10 to 18 then runs unchanged. Otherwise it
+runs inside a projection that casts each such column to the same type with
+those DECIMALs widened to width 38. The cast is exact, and the projection
+keeps the query's column names and row order. Values are decoded by their
+column's type, never by their shape. `avg` of a DECIMAL is a DOUBLE in
+DuckDB and stays one.
+
+Statements that are not queries run unchanged and keep the driver's values.
+A hand-written `INSERT/UPDATE/DELETE ... RETURNING` passed to `execute/4` is
+such a statement; write through `execute_write/3` to get exact RETURNING
+values (below). A query DuckDB cannot `DESCRIBE` but can still run is refused
+with a `Selecto.Error` (`reason: :inexact_driver_decimal`) when its result
+holds a value shaped like a DECIMAL of width 10 to 18. So is a column whose
+type text the adapter cannot parse when it mentions such a DECIMAL.
 
 Portable writes (`execute_write/3`, `execute_write_unsafe/3`) return these
 widths exactly: inserts, updates, upserts, deletes, batches and graphs,
@@ -135,6 +155,88 @@ no declared type fails with `:execution_failed`; declare the field decimal. A
 driver tuple of width 10 to 18 passed as the value of a field declared decimal
 is still refused with `:invalid_value`, since the adapter cannot tell whether
 it was truncated.
+
+## Streaming
+
+```elixir
+{:ok, stream, columns} =
+  SelectoDBDuckDB.Adapter.stream(conn, "SELECT id, amount FROM ledger WHERE id > $1", [0], [])
+
+Enum.each(stream, fn [id, amount] -> ... end)
+```
+
+`stream/4` binds the query before it returns, so a query DuckDB cannot bind
+fails then. Each enumeration runs the query and fetches its result with
+`Duckdbex.fetch_chunk/1`, one DuckDB data chunk (up to 2,048 rows) at a
+time, decoding DECIMALs exactly as `execute/4` does. The result is released
+when the enumeration finishes, halts early or raises. A failure while
+rows are read raises a `Selecto.Error` without the driver's message. Only
+queries stream; other statements are refused with a validation error.
+Duckdbex 0.3.21 materializes a statement's result inside DuckDB, so DuckDB
+holds the whole result in native memory while the stream builds Elixir
+terms one chunk at a time.
+
+## Parquet and CSV files
+
+`SelectoDBDuckDB.Files` builds `read_parquet(...)` and `read_csv(...)`
+relations and runs `COPY (query) TO ... (FORMAT PARQUET | CSV)`. Each path is
+confined to a `:root` directory: it is resolved against the root, with `..`
+and every symbolic link followed, and refused unless it stays inside.
+URLs, control characters and glob syntax other than `*` and `?` in the file
+name are refused. Wildcards are expanded by the adapter, and each matching
+file is checked. Options come from an allowlist, and their values are
+validated and rendered by the adapter. `COPY` exports a single read query,
+binds its parameters, and refuses to replace an existing file unless given
+`overwrite: true`.
+
+```elixir
+alias SelectoDBDuckDB.Files
+
+{:ok, %{rows: 1_000}} =
+  Files.copy_to(conn, "SELECT * FROM sales WHERE year = $1", [2026], "sales.parquet",
+    root: dir, compression: :zstd)
+
+{:ok, relation} = Files.read_parquet("sales.parquet", root: dir)
+SelectoDBDuckDB.Adapter.execute(conn, "SELECT sum(amount) FROM " <> relation, [], [])
+
+{:ok, relation} =
+  Files.read_csv("prices.csv", root: dir, header: true,
+    columns: [{"sku", "VARCHAR"}, {"price", "DECIMAL(12,2)"}])
+```
+
+Refusals are `Selecto.Error` validation errors whose `details.reason` names
+the cause (`:path_outside_root`, `:file_exists`, `:invalid_option`, ...).
+
+## Analytical SQL
+
+`SelectoDBDuckDB.Analytics` renders DuckDB's analytical clauses from
+validated arguments, with names quoted by the adapter and numbers rendered by
+it:
+
+- `qualify_top_n/1` and `qualify/4`: `QUALIFY row_number() OVER (...) <= n`
+  and other ranking or counting windows.
+- `asof_join/3`: `ASOF [LEFT] JOIN ... ON <equalities> AND <inequality>`.
+- `sample/3`: `USING SAMPLE bernoulli(10 PERCENT) REPEATABLE (42)`
+  (`:bernoulli`, `:system`, or `:reservoir` with `{n, :rows}`). DuckDB
+  repeats a seeded sample only when the scan itself is repeatable, as on a
+  single thread.
+- `approx_quantile/2` and `histogram/1`.
+
+```elixir
+alias SelectoDBDuckDB.Analytics, as: A
+
+"SELECT region, id, amount FROM sales " <>
+  A.qualify_top_n(partition_by: ["region"], order_by: [{"amount", :desc}])
+
+"SELECT t.id, q.price FROM trades AS t " <>
+  A.asof_join("quotes", "q", by: [{{"t", "symbol"}, {"q", "symbol"}}],
+    match: {{"t", "ts"}, :>=, {"q", "ts"}})
+```
+
+Their results go through the ordinary read path, so `histogram` keys and the
+list form of `approx_quantile` over a DECIMAL come back as exact `Decimal`
+values. A scalar `approx_quantile` of a DECIMAL is an approximate BIGINT in
+DuckDB.
 
 ## Governed writes
 

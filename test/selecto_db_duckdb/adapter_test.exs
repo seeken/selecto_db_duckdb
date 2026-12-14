@@ -94,9 +94,10 @@ defmodule SelectoDBDuckDB.AdapterTest do
              {:error, {:invalid_connection, :invalid}}
   end
 
-  test "duckdb adapter reports rollup support and no stream support" do
+  test "duckdb adapter reports rollup and stream support" do
     assert SelectoDBDuckDB.Adapter.supports?(:rollup)
-    refute SelectoDBDuckDB.Adapter.supports?(:stream)
+    assert SelectoDBDuckDB.Adapter.supports?(:stream)
+    assert function_exported?(SelectoDBDuckDB.Adapter, :stream, 4)
   end
 
   defp normalize_cell({upper, lower}) when is_integer(upper) and is_integer(lower) do

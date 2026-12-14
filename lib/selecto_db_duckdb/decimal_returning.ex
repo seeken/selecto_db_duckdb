@@ -6,10 +6,12 @@ defmodule SelectoDBDuckDB.DecimalReturning do
   # `enif_make_int`, which keeps only the low 32 bits: a DECIMAL(12,2)
   # holding 21474836.48 comes back as -21474836.48.
   #
-  # Reads keep that limit (README, "DECIMAL widths 10 to 18"). Portable
-  # writes repair their RETURNING values from the same statement: each
-  # returned column also returns `typeof(column)` and, when that type may
-  # hold a DECIMAL of width 10-19, DuckDB's exact text of the value.
+  # Reads widen such columns inside DuckDB before the driver sees them
+  # (SelectoDBDuckDB.DecimalRead). A write's RETURNING cannot be wrapped in
+  # a query, so portable writes repair their RETURNING values from the same
+  # statement instead: each returned column also returns `typeof(column)`
+  # and, when that type may hold a DECIMAL of width 10-19, DuckDB's exact
+  # text of the value.
   # `typeof` is a constant, so DuckDB folds the test away for other columns.
   # Each affected value is rebuilt from the text, checked against the
   # driver's low 32 bits, and returned in the driver's own
@@ -244,139 +246,29 @@ defmodule SelectoDBDuckDB.DecimalReturning do
 
   def classify(_type), do: :refuse
 
-  # DuckDB's type text, as `typeof` prints it, into {:decimal, w, s},
-  # {:list, t}, {:struct, [{name, t}]}, {:union, [{tag, t}]}, {:map, k, v},
-  # :other (a type that cannot hold a DECIMAL) or :unknown (text this parser
-  # does not know that mentions a DECIMAL).
-  defp parse_type("STRUCT(" <> rest), do: parse_fields(rest, :struct, [])
-  defp parse_type("UNION(" <> rest), do: parse_fields(rest, :union, [])
-
-  defp parse_type("MAP(" <> rest) do
-    with {:ok, key, ", " <> rest} <- parse_type(rest),
-         {:ok, value, ")" <> rest} <- parse_type(rest) do
-      parse_suffix({:map, key, value}, rest)
-    else
-      _ -> :error
-    end
-  end
-
-  defp parse_type("DECIMAL(" <> _ = text) do
-    case Regex.run(~r/\ADECIMAL\((\d+),(\d+)\)/, text) do
-      [match, width, scale] ->
-        parse_suffix(
-          {:decimal, String.to_integer(width), String.to_integer(scale)},
-          binary_part(text, byte_size(match), byte_size(text) - byte_size(match))
-        )
-
-      nil ->
-        :error
-    end
-  end
-
+  # DuckDB's type text, as `typeof` prints it (SelectoDBDuckDB.TypeText),
+  # as the tree risky?/2 walks: {:decimal, w, s}, {:list, t} (LIST or
+  # ARRAY), {:struct, [{name, t}]}, {:union, [{tag, t}]}, {:map, k, v},
+  # :other (a type that cannot hold a DECIMAL) or :unknown (text the parser
+  # keeps whole that mentions a DECIMAL).
   defp parse_type(text) do
-    case scan_other(text, 0, 0) do
-      {:ok, 0} ->
-        :error
-
-      {:ok, size} ->
-        <<base::binary-size(^size), rest::binary>> = text
-        parse_suffix(if(String.contains?(base, "DECIMAL"), do: :unknown, else: :other), rest)
-
-      :error ->
-        :error
+    case SelectoDBDuckDB.TypeText.parse(text) do
+      {:ok, parsed} -> {:ok, walk_tree(parsed), ""}
+      :error -> :error
     end
   end
 
-  # A type name such as `TIMESTAMP WITH TIME ZONE` or `ENUM('a', 'b')`: up to
-  # a `,`, `)` or `[` outside parentheses and quotes.
-  defp scan_other(text, size, depth) do
-    case text do
-      <<_::binary-size(^size)>> ->
-        if depth == 0, do: {:ok, size}, else: :error
+  defp walk_tree({:decimal, _width, _scale} = type), do: type
+  defp walk_tree({:list, type}), do: {:list, walk_tree(type)}
+  defp walk_tree({:array, type, _size}), do: {:list, walk_tree(type)}
 
-      <<_::binary-size(^size), c, _::binary>> when c in [?,, ?), ?[] and depth == 0 ->
-        {:ok, size}
+  defp walk_tree({kind, fields}) when kind in [:struct, :union],
+    do: {kind, Enum.map(fields, fn {name, type} -> {name, walk_tree(type)} end)}
 
-      <<_::binary-size(^size), ?(, _::binary>> ->
-        scan_other(text, size + 1, depth + 1)
+  defp walk_tree({:map, key, value}), do: {:map, walk_tree(key), walk_tree(value)}
 
-      <<_::binary-size(^size), ?), _::binary>> ->
-        scan_other(text, size + 1, depth - 1)
-
-      <<_::binary-size(^size), quote, _::binary>> when quote in [?', ?"] ->
-        case skip_quoted(text, size + 1, quote) do
-          {:ok, size} -> scan_other(text, size, depth)
-          :error -> :error
-        end
-
-      _ ->
-        scan_other(text, size + 1, depth)
-    end
-  end
-
-  # Past a quoted string whose quote is doubled inside it.
-  defp skip_quoted(text, size, quote) do
-    case text do
-      <<_::binary-size(^size), ^quote, ^quote, _::binary>> -> skip_quoted(text, size + 2, quote)
-      <<_::binary-size(^size), ^quote, _::binary>> -> {:ok, size + 1}
-      <<_::binary-size(^size), _, _::binary>> -> skip_quoted(text, size + 1, quote)
-      _ -> :error
-    end
-  end
-
-  defp parse_fields(text, kind, fields) do
-    with {:ok, name, " " <> rest} <- parse_name(text),
-         {:ok, type, rest} <- parse_type(rest) do
-      fields = [{name, type} | fields]
-
-      case rest do
-        ", " <> rest -> parse_fields(rest, kind, fields)
-        ")" <> rest -> parse_suffix({kind, Enum.reverse(fields)}, rest)
-        _ -> :error
-      end
-    else
-      _ -> :error
-    end
-  end
-
-  # A field name: "quoted", with "" for a quote, or bare up to a space.
-  defp parse_name("\"" <> rest), do: unquote_name(rest, [])
-
-  defp parse_name(text) do
-    case :binary.split(text, " ") do
-      [name, rest] when name != "" ->
-        if String.contains?(name, ["(", ")", ",", "\"", "[", "]"]),
-          do: :error,
-          else: {:ok, name, " " <> rest}
-
-      _ ->
-        :error
-    end
-  end
-
-  defp unquote_name("\"\"" <> rest, acc), do: unquote_name(rest, [?" | acc])
-
-  defp unquote_name("\"" <> rest, acc),
-    do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary(), rest}
-
-  defp unquote_name(<<c, rest::binary>>, acc), do: unquote_name(rest, [c | acc])
-  defp unquote_name(<<>>, _acc), do: :error
-
-  # `[]` (LIST) and `[n]` (ARRAY) suffixes.
-  defp parse_suffix(type, "[" <> rest) do
-    case Regex.run(~r/\A\d*\]/, rest) do
-      [match] ->
-        parse_suffix(
-          {:list, type},
-          binary_part(rest, byte_size(match), byte_size(rest) - byte_size(match))
-        )
-
-      nil ->
-        :error
-    end
-  end
-
-  defp parse_suffix(type, rest), do: {:ok, type, rest}
+  defp walk_tree({:other, text}),
+    do: if(String.contains?(text, "DECIMAL"), do: :unknown, else: :other)
 
   defp affected_type?(type) do
     ~r/DECIMAL\((\d+),\d+\)/

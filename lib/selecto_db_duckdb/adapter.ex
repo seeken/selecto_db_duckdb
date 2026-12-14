@@ -14,7 +14,7 @@ defmodule SelectoDBDuckDB.Adapter do
 
   alias Selecto.Write.{Batch, Command, Error, Graph, Preview, Result}
   alias Selecto.Write.Graph.Materializer
-  alias SelectoDBDuckDB.WriteCompiler
+  alias SelectoDBDuckDB.{DecimalRead, Driver, WriteCompiler}
 
   @missing_dependency {:adapter_dependency_missing, :duckdbex}
   @transaction_depth_key {__MODULE__, :transaction_depth}
@@ -131,6 +131,36 @@ defmodule SelectoDBDuckDB.Adapter do
     execute(connection, query, params, [])
   end
 
+  @doc """
+  Streams a read query's rows lazily, one DuckDB result chunk at a time.
+
+  Returns `{:ok, stream, columns}`. The query is bound (and refused, when
+  DuckDB cannot bind it) before this returns; it runs each time the stream
+  is enumerated. Every DECIMAL is returned as an exact `Decimal`, as from
+  `execute/4`. Only queries stream; other statements are refused with a
+  validation error.
+  """
+  @impl true
+  def stream(connection, query, params, opts) do
+    resolved_connection = resolve_connection(connection)
+
+    cond do
+      not dependency_available?() ->
+        {:error, @missing_dependency}
+
+      not is_reference(resolved_connection) ->
+        {:error, {:invalid_connection, connection}}
+
+      true ->
+        SelectoDBDuckDB.RowStream.open(
+          resolved_connection,
+          normalize_query(query),
+          normalize_params(params || []),
+          opts
+        )
+    end
+  end
+
   @impl true
   def placeholder(index), do: ["$", Integer.to_string(index)]
 
@@ -201,7 +231,15 @@ defmodule SelectoDBDuckDB.Adapter do
       :cube,
       :grouping_sets,
       :right_join,
-      :full_join
+      :full_join,
+      :stream,
+      :qualify,
+      :asof_join,
+      :sample,
+      :approx_quantile,
+      :histogram,
+      :parquet,
+      :csv
     ]
   end
 
@@ -841,36 +879,16 @@ defmodule SelectoDBDuckDB.Adapter do
 
   defp open_database(_database, config), do: {:error, {:invalid_duckdb_config, config}}
 
+  # Reads are planned so that every DECIMAL comes back exact, as a Decimal
+  # (SelectoDBDuckDB.DecimalRead); other statements run unchanged.
   defp execute_query(connection, query, params) do
-    with {:ok, result_ref} <- Duckdbex.query(connection, query, params),
-         {:ok, result} <- fetch_result(result_ref) do
-      {:ok, result}
+    run = &Driver.query(connection, &1, &2)
+
+    with {:ok, plan} <- DecimalRead.plan(query, params, run),
+         {:ok, result} <- run.(plan.sql, params) do
+      DecimalRead.finish(result, plan)
     end
   end
-
-  defp fetch_result(result_ref) do
-    columns_result = Duckdbex.columns(result_ref)
-    rows_result = Duckdbex.fetch_all(result_ref)
-    :ok = Duckdbex.release(result_ref)
-
-    with columns when is_list(columns) <- columns_result,
-         rows when is_list(rows) <- rows_result do
-      columns = Enum.map(columns, &to_string/1)
-      {:ok, %{rows: rows, columns: columns, num_rows: mutation_count(columns, rows)}}
-    else
-      {:error, reason} -> {:error, reason}
-      other -> {:error, {:unexpected_duckdb_result, other}}
-    end
-  end
-
-  defp mutation_count(["Count"], [[count]]) when is_integer(count), do: count
-
-  defp mutation_count(["Count"], [[{upper, lower}]])
-       when is_integer(upper) and is_integer(lower),
-       do: Duckdbex.hugeint_to_integer({upper, lower})
-
-  defp mutation_count(["Count"], []), do: 0
-  defp mutation_count(_columns, rows), do: length(rows)
 
   defp resolve_connection(%{adapter: _adapter, connection: nested_connection}) do
     resolve_connection(nested_connection)
@@ -903,7 +921,8 @@ defmodule SelectoDBDuckDB.Adapter do
     Code.ensure_loaded?(Duckdbex) and function_exported?(Duckdbex, :open, 0) and
       function_exported?(Duckdbex, :open, 1) and function_exported?(Duckdbex, :connection, 1) and
       function_exported?(Duckdbex, :query, 3) and function_exported?(Duckdbex, :columns, 1) and
-      function_exported?(Duckdbex, :fetch_all, 1) and function_exported?(Duckdbex, :release, 1) and
+      function_exported?(Duckdbex, :fetch_all, 1) and
+      function_exported?(Duckdbex, :fetch_chunk, 1) and function_exported?(Duckdbex, :release, 1) and
       function_exported?(Duckdbex, :begin_transaction, 1) and
       function_exported?(Duckdbex, :commit, 1) and
       function_exported?(Duckdbex, :rollback, 1)
