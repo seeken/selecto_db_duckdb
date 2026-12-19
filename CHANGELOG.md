@@ -4,6 +4,15 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Support `date_trunc` (`Selecto.Expr.date_trunc/2`) and JSON path existence
+  (`Selecto.Expr.json_path_exists/2`). A number in the path names an array element
+  or an object key, whichever the value there has. A wildcard or a negative index
+  in the path is refused, as on the other databases. A named time zone and the other
+  JSON operations are refused.
+- A cast of a literal to another type, such as
+  `Selecto.Expr.cast({:literal, "00701"}, :integer)` or of `7` to `:string`,
+  runs. DuckDB refused the query, because it evaluated the cast before the value
+  was bound.
 - Fix reads of DECIMAL widths 10 to 18, which Duckdbex 0.3.21 silently
   truncated to the low 32 bits of their unscaled integer on every read path
   (a `DECIMAL(12,2)` holding 99999999.99 read as 14100654.07). Each query is

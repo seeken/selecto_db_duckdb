@@ -4,6 +4,8 @@ defmodule SelectoDBDuckDB.Dialect do
   @behaviour Selecto.DB.Dialect
 
   alias Selecto.Dialect.DateTime.Operation, as: DateTimeOperation
+  alias Selecto.Dialect.Json.KeyExists
+  alias Selecto.Dialect.Json.Operation, as: JsonOperation
   alias Selecto.Dialect.Predicate.Comparison
 
   @impl true
@@ -19,8 +21,97 @@ defmodule SelectoDBDuckDB.Dialect do
     end
   end
 
+  # DATE_TRUNC of a DATE may return a DATE, so wall-clock values are cast.
+  def render_datetime_operation(%DateTimeOperation{operation: :truncate} = operation, _selecto) do
+    truncated = ["DATE_TRUNC('", Atom.to_string(operation.part), "', ", operation.expression, ")"]
+
+    cond do
+      temporal_conversion_requested?(operation.options) ->
+        unsupported_datetime(operation)
+
+      Map.get(operation.options, :source_type) in [:date, :naive_datetime, :timestamp] ->
+        {:ok, ["CAST(", truncated, " AS TIMESTAMP)"]}
+
+      true ->
+        {:ok, truncated}
+    end
+  end
+
   def render_datetime_operation(%DateTimeOperation{} = operation, _selecto),
     do: unsupported_datetime(operation)
+
+  # Path existence is the only JSON operation here; a JSON Pointer names object
+  # keys and array elements alike.
+  @impl true
+  def render_json_key_exists(%KeyExists{path: [_segment | _rest] = path} = fragment, _selecto) do
+    column = json_column(fragment)
+
+    if Enum.any?(path, &padded_index?/1),
+      do: {:ok, [Enum.reduce(path, column, &json_step/2), " IS NOT NULL"]},
+      else: {:ok, ["json_exists(", column, ", ", pointer(path), ")"]}
+  end
+
+  def render_json_key_exists(%KeyExists{}, _selecto),
+    do: {:error, Selecto.Error.validation_error("a JSON path needs at least one segment", %{})}
+
+  @impl true
+  def render_json_operation(%JsonOperation{operation: :json_path_exists} = operation, selecto) do
+    # `$.a[0]`, `$[0]` and `a` alike.
+    path =
+      operation.path
+      |> String.replace(~r/\A\$(?=[.\[]|\z)/, "")
+      |> String.split(~r/[\.\[\]]/, trim: true)
+
+    # A pointer would look for a key of that name.
+    if segment = Enum.find(path, &(&1 =~ ~r/\A(\*|-[0-9]+)\z/)),
+      do: raise(ArgumentError, "invalid JSON path segment: #{inspect(segment)}")
+
+    render_json_key_exists(
+      %KeyExists{column: operation.column, path: path, table_alias: operation.table_alias},
+      selecto
+    )
+  end
+
+  def render_json_operation(%JsonOperation{} = operation, _selecto) do
+    {:error,
+     Selecto.Error.validation_error("DuckDB does not support this JSON operation", %{
+       operation: operation.operation,
+       unsupported_feature: :json_operation
+     })}
+  end
+
+  defp json_column(%KeyExists{column: column, table_alias: nil}), do: quoted(column)
+
+  defp json_column(%KeyExists{column: column, table_alias: table_alias}),
+    do: [quoted(table_alias), ".", quoted(column)]
+
+  defp quoted(name), do: SelectoDBDuckDB.Adapter.quote_identifier(to_string(name))
+
+  # A pointer has no array index with a leading zero, so `01` is looked up step by
+  # step: in an array it is the element 1, in an object the key.
+  defp padded_index?(segment), do: to_string(segment) =~ ~r/\A0[0-9]{1,8}\z/
+
+  defp json_step(segment, document) do
+    if padded_index?(segment) do
+      index = segment |> to_string() |> String.to_integer()
+
+      [
+        ["(SELECT CASE json_type(step.value) WHEN 'ARRAY' THEN json_extract(step.value, "],
+        [pointer([index]), ") ELSE json_extract(step.value, ", pointer([segment]), ") END"],
+        [" FROM (SELECT ", document, " AS value) AS step)"]
+      ]
+    else
+      ["json_extract(", document, ", ", pointer([segment]), ")"]
+    end
+  end
+
+  defp pointer(path) do
+    pointer = path |> Enum.map_join(&("/" <> pointer_segment(&1))) |> String.replace("'", "''")
+    ["'", pointer, "'"]
+  end
+
+  defp pointer_segment(segment),
+    do: segment |> to_string() |> String.replace("~", "~0") |> String.replace("/", "~1")
 
   @impl true
   def render_comparison(%Comparison{} = comparison, _selecto) do
@@ -208,7 +299,7 @@ defmodule SelectoDBDuckDB.Dialect do
       ) do
     with {:ok, target} <- Map.fetch(@computed_casts, type),
          true <- computed_sql?(expression) do
-      {:ok, ["CAST(", expression, " AS ", target, ")"]}
+      {:ok, computed_cast(expression, target)}
     else
       _ -> invalid_computed_value(:cast)
     end
@@ -233,6 +324,21 @@ defmodule SelectoDBDuckDB.Dialect do
 
   def render_computed_value(fragment, _selecto),
     do: invalid_computed_value(Map.get(fragment, :operation, :unknown))
+
+  # DuckDB types a marker by the cast around it and Duckdbex binds text as text
+  # only, so text is bound first and converted by a second cast. DuckDB evaluates
+  # a cast of a cast marker before the value is bound, and fails; not so through
+  # a subquery.
+  defp computed_cast({:param, value} = marker, target)
+       when is_binary(value) and target != "VARCHAR",
+       do: marker |> computed_cast("VARCHAR") |> computed_cast(target)
+
+  defp computed_cast(["CAST(", {:param, _value}, " AS ", target, ")"] = cast, target), do: cast
+
+  defp computed_cast(["CAST(", {:param, _value}, " AS ", _type, ")"] = cast, target),
+    do: ["CAST((SELECT ", cast, ") AS ", target, ")"]
+
+  defp computed_cast(expression, target), do: ["CAST(", expression, " AS ", target, ")"]
 
   # Compiled SQL iodata with bound parameter markers, not empty.
   defp computed_sql?(value), do: sql?(value) and present?(value)
