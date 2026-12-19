@@ -4,6 +4,10 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- The lock file takes `decimal` 3.2.1, which fixes
+  [EEF-CVE-2026-137152](https://osv.dev/vulnerability/EEF-CVE-2026-137152): a long
+  text could stall the parser. A host's own lock file decides for the host, so
+  update `decimal` there too.
 - Support `date_trunc` (`Selecto.Expr.date_trunc/2`) and JSON path existence
   (`Selecto.Expr.json_path_exists/2`). A number in the path names an array element
   or an object key, whichever the value there has. A wildcard or a negative index
