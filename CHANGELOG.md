@@ -4,6 +4,13 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Breaking: a time assigned to a column declared `storage: :naive_utc` is stored in
+  UTC. Before, a session outside UTC stored its local time, whatever form the
+  value had. Rows that such a session wrote are still wrong: find them by writer
+  and date, and repair them once with
+  `UPDATE t SET col = (col AT TIME ZONE '<session zone>') AT TIME ZONE 'UTC' WHERE ...`.
+  See `docs/read_clocks.md` of selecto.
+- Epoch columns take dates and times in writes, which failed before.
 - Security: the tenant guard of a reference takes a list of tenants, so that a write
   under a limit such as `{"tenant_id", {:in, [7, 8]}}` cannot refer to another
   tenant's row. Needs the `selecto` release that sends the list.

@@ -228,6 +228,9 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
+  def compile_value({:literal, {:system, :utc_now}}, _opts, _offset),
+    do: {:ok, %{text: "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')", params: []}}
+
   def compile_value({:literal, value}, _opts, offset), do: parameter(value, offset)
 
   def compile_value({:context, key}, opts, offset) do
@@ -256,15 +259,15 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     |> Enum.reduce_while({:ok, [], 0}, fn %{field: field, value: value},
                                           {:ok, compiled, offset} ->
       case compile_assignment_value(value, field, opts, offset) do
-        {:ok, value} ->
+        {:ok, compiled_value} ->
           assignment = %{
             field: field,
             column: quote_identifier(field),
-            text: cast_assignment(value.text, field, opts, value.params),
-            params: value.params
+            text: assignment_text(value, compiled_value, field, opts),
+            params: compiled_value.params
           }
 
-          {:cont, {:ok, [assignment | compiled], offset + length(value.params)}}
+          {:cont, {:ok, [assignment | compiled], offset + length(compiled_value.params)}}
 
         {:error, _} = error ->
           {:halt, error}
@@ -280,7 +283,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   # of asking DuckDB to compare VARCHAR/DOUBLE against the parent's scale.
   defp compile_assignment_value(value, field, opts, offset) do
     with {:ok, compiled} <- compile_value(value, opts, offset) do
-      if duckdb_type(fetch_field_type(Keyword.get(opts, :field_types, %{}), field)) == :decimal do
+      if declared_type(field, opts) == :decimal do
         case compiled.params do
           [value] -> decimal_parameter(value, offset)
           [] -> {:ok, compiled}
@@ -779,8 +782,24 @@ defmodule SelectoDBDuckDB.WriteCompiler do
         Map.get(metadata, :foreign_key_guards, []) != []
       )
 
+  # A datetime without a zone keeps its digits: in a cast to TIMESTAMPTZ it would
+  # pass through the session's zone, where some local times do not exist. One
+  # that is read in that zone has its cast already.
+  defp assignment_text({:literal, %NaiveDateTime{}}, compiled, _field, _opts),
+    do: "(SELECT CAST(#{compiled.text} AS TIMESTAMP))"
+
+  defp assignment_text({:literal, %TypedParam{cast: cast}}, compiled, _field, _opts)
+       when cast in [:session_instant, :session_seconds, :session_milliseconds],
+       do: compiled.text
+
+  defp assignment_text(_value, compiled, field, opts),
+    do: cast_assignment(compiled.text, field, opts, compiled.params)
+
+  defp declared_type(field, opts),
+    do: opts |> Keyword.get(:field_types, %{}) |> fetch_field_type(field) |> duckdb_type()
+
   defp cast_assignment(text, field, opts, params) do
-    declared_type = fetch_field_type(Keyword.get(opts, :field_types, %{}), field) |> duckdb_type()
+    declared_type = declared_type(field, opts)
 
     inferred_type =
       if Keyword.get(opts, :infer_assignment_types?, false),
