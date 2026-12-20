@@ -608,18 +608,36 @@ defmodule SelectoDBDuckDB.WriteCompiler do
          offset
        ) do
     alias_name = quote_identifier("selecto_fk_parent")
+    tenant_column = "#{alias_name}.#{quote_identifier(tenant_field)}"
+    tenants = List.wrap(tenant)
 
-    with {:ok, tenant_parameter} <- parameter(tenant, offset + 1) do
+    with {:ok, scope} <- tenant_equalities(tenant_column, tenants, offset + 1) do
       {:ok,
        IO.iodata_to_binary([
          "EXISTS (SELECT 1 FROM #{quote_relation(relation)} AS #{alias_name} ",
          "WHERE #{comparison.("#{alias_name}.#{quote_identifier(target_field)}")} ",
-         "AND #{alias_name}.#{quote_identifier(tenant_field)} = ",
-         tenant_parameter.text,
-         ")"
-       ]), [value, tenant]}
+         "AND #{scope})"
+       ]), [value | tenants]}
     end
   end
+
+  defp tenant_equalities(column, tenants, offset) do
+    tenants
+    |> Enum.with_index(offset)
+    |> Enum.reduce_while({:ok, []}, fn {tenant, index}, {:ok, texts} ->
+      case parameter(tenant, index) do
+        {:ok, parameter} -> {:cont, {:ok, ["#{column} = #{parameter.text}" | texts]}}
+        {:error, _error} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, texts} -> {:ok, texts |> Enum.reverse() |> any_of()}
+      error -> error
+    end
+  end
+
+  defp any_of([text]), do: text
+  defp any_of(texts), do: "(#{Enum.join(texts, " OR ")})"
 
   defp compile_predicate_list([], _separator, _opts, _offset),
     do: {:error, Error.new(:invalid_predicate, "boolean predicate groups must not be empty")}

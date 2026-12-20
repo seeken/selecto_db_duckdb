@@ -93,6 +93,21 @@ defmodule SelectoDBDuckDB.TenantForeignKeyGuardTest do
              [[7, 70, "t"], [7, 70, "t"]]
   end
 
+  test "a guard takes any of several tenants", %{connection: connection} do
+    execute!(connection, "INSERT INTO projects VALUES (90, 9)")
+    guard = %{@tenant_guard | tenant_value: [7, 8]}
+
+    for {project, rows} <- [{70, 1}, {80, 1}, {90, 0}], write <- [:insert, :update] do
+      metadata = %{field_types: @field_types, foreign_key_guards: [guard]}
+      command = if write == :insert, do: insert!(project), else: update!(project)
+      result = Adapter.execute_write_unsafe(connection, %{command | metadata: metadata}, [])
+
+      if rows == 1,
+        do: assert({:ok, %Result{affected_rows: 1}} = result),
+        else: assert({:error, %Error{type: :cardinality_mismatch}} = result)
+    end
+  end
+
   test "update guards are numbered at compile time, not by rewriting identifier text", %{
     connection: connection
   } do

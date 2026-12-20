@@ -4,6 +4,9 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Security: the tenant guard of a reference takes a list of tenants, so that a write
+  under a limit such as `{"tenant_id", {:in, [7, 8]}}` cannot refer to another
+  tenant's row. Needs the `selecto` release that sends the list.
 - The lock file takes `decimal` 3.2.1, which fixes
   [EEF-CVE-2026-137152](https://osv.dev/vulnerability/EEF-CVE-2026-137152): a long
   text could stall the parser. A host's own lock file decides for the host, so
