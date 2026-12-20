@@ -112,7 +112,7 @@ defmodule SelectoDBDuckDB.PostImage do
          {:ok, scope} <-
            WriteCompiler.compile_predicate(
              predicate,
-             [context: Keyword.get(opts, :context, %{})],
+             Keyword.take(opts, [:context, :session_zone]),
              length(params)
            ) do
       {database, schema_name} = schema

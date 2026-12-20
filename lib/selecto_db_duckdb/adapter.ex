@@ -12,6 +12,7 @@ defmodule SelectoDBDuckDB.Adapter do
   @behaviour Selecto.DB.Adapter
   @behaviour Selecto.DB.WriteAdapter
 
+  alias Selecto.SQL.TypedParam
   alias Selecto.Write.{Batch, Command, Error, Graph, Preview, Result}
   alias Selecto.Write.Graph.Materializer
   alias SelectoDBDuckDB.{DecimalRead, Driver, WriteCompiler}
@@ -198,6 +199,11 @@ defmodule SelectoDBDuckDB.Adapter do
     ]
   end
 
+  # The driver binds a datetime as text, which a parameter cast to TIMESTAMP refuses.
+  # The scalar SELECT keeps the parameter's own type, as above.
+  def parameter_placeholder(index, %TypedParam{value: %NaiveDateTime{}}),
+    do: ["(SELECT CAST(", placeholder(index), " AS VARCHAR))"]
+
   def parameter_placeholder(index, _value), do: placeholder(index)
 
   defp exact_decimal_shape(0, _exponent), do: {1, 0}
@@ -336,11 +342,15 @@ defmodule SelectoDBDuckDB.Adapter do
   @impl Selecto.DB.WriteAdapter
   def preview_write(connection, write, opts \\ [])
 
-  def preview_write(_connection, %Command{} = command, opts),
-    do: WriteCompiler.preview(command, opts)
+  def preview_write(connection, %Command{} = command, opts),
+    do: WriteCompiler.preview(command, with_session_zone(opts, connection))
 
-  def preview_write(_connection, %Batch{} = batch, opts), do: WriteCompiler.preview(batch, opts)
-  def preview_write(_connection, %Graph{} = graph, opts), do: preview_graph(graph, opts)
+  def preview_write(connection, %Batch{} = batch, opts),
+    do: WriteCompiler.preview(batch, with_session_zone(opts, connection))
+
+  def preview_write(connection, %Graph{} = graph, opts),
+    do: preview_graph(graph, with_session_zone(opts, connection))
+
   def preview_write(_connection, write, _opts), do: invalid_write_input(write)
 
   @doc """
@@ -369,7 +379,7 @@ defmodule SelectoDBDuckDB.Adapter do
 
   def execute_write_unsafe(connection, %Command{} = command, opts) do
     with :ok <- Command.validate(command) do
-      with_write_transaction(connection, opts, fn tx ->
+      with_write_transaction(connection, opts, fn tx, opts ->
         execute_write_command(tx, command, opts)
       end)
     end
@@ -377,7 +387,7 @@ defmodule SelectoDBDuckDB.Adapter do
 
   def execute_write_unsafe(connection, %Batch{} = batch, opts) do
     with :ok <- Batch.validate(batch) do
-      with_write_transaction(connection, opts, fn tx ->
+      with_write_transaction(connection, opts, fn tx, opts ->
         Enum.reduce_while(batch.commands, {:ok, []}, fn command, {:ok, results} ->
           case execute_write_command(tx, command, opts) do
             {:ok, result} -> {:cont, {:ok, results ++ [result]}}
@@ -390,7 +400,9 @@ defmodule SelectoDBDuckDB.Adapter do
 
   def execute_write_unsafe(connection, %Graph{} = graph, opts) do
     with :ok <- Graph.validate(graph) do
-      with_write_transaction(connection, opts, fn tx -> execute_graph(tx, graph, opts) end)
+      with_write_transaction(connection, opts, fn tx, opts ->
+        execute_graph(tx, graph, opts)
+      end)
     end
   end
 
@@ -634,10 +646,27 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   defp with_write_transaction(connection, opts, fun) do
-    case transaction(connection, fun, opts) do
+    run = fn tx -> fun.(tx, with_session_zone(opts, tx)) end
+
+    case transaction(connection, run, opts) do
       {:ok, result} -> {:ok, result}
       {:error, %Error{} = error} -> {:error, error}
       {:error, reason} -> {:error, write_error(:transaction_failed, reason)}
+    end
+  end
+
+  # The compiler asks only for a filter whose reading has no zone. A preview may
+  # have no connection; its statement then casts in the session that runs it.
+  defp with_session_zone(opts, connection) when connection in [nil, :compile_only], do: opts
+
+  defp with_session_zone(opts, connection),
+    do: Keyword.put(opts, :session_zone, fn -> session_zone(connection) end)
+
+  defp session_zone(connection) do
+    case execute(connection, "SELECT current_setting('TimeZone')", [], []) do
+      {:ok, %{rows: [[zone]]}} -> {:ok, zone}
+      {:ok, _unreadable} -> {:error, write_error(:execution_failed, :session_time_zone)}
+      {:error, reason} -> {:error, write_error(:execution_failed, reason)}
     end
   end
 

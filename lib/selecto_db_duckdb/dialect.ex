@@ -125,7 +125,7 @@ defmodule SelectoDBDuckDB.Dialect do
     "decimal" => "DECIMAL(38, 10)",
     "boolean" => "BOOLEAN",
     "date" => "DATE",
-    "utc_datetime" => "TIMESTAMP"
+    "utc_datetime" => "TIMESTAMPTZ"
   }
 
   # Governed computed values: the canonical casts and days_between. Other
@@ -320,6 +320,77 @@ defmodule SelectoDBDuckDB.Dialect do
         {:ok,
          ["date_diff('day', CAST(", start, " AS TIMESTAMP), CAST(", finish, " AS TIMESTAMP))"]},
       else: invalid_computed_value(:days_between)
+  end
+
+  # A timestamp without a zone holds UTC.
+  def render_computed_value(
+        %{
+          __struct__: Selecto.Dialect.ComputedValue,
+          operation: :stored_instant,
+          expression: value
+        },
+        _selecto
+      ) do
+    {:ok,
+     [
+       "(CASE WHEN typeof(",
+       value,
+       ") = 'TIMESTAMP WITH TIME ZONE' THEN CAST(",
+       value,
+       " AS TIMESTAMPTZ) ELSE CAST(",
+       value,
+       " AS TIMESTAMP) AT TIME ZONE 'UTC' END)"
+     ]}
+  end
+
+  # The form of CAST(value AS VARCHAR) in a session of that zone, else in this
+  # one; the offset only where the stored value has a zone.
+  def render_computed_value(
+        %{
+          __struct__: Selecto.Dialect.ComputedValue,
+          operation: :instant_text,
+          expression: value,
+          path: [zone, offset]
+        },
+        _selecto
+      ) do
+    zone = zone || "current_setting('TimeZone')"
+    local = ["(", value, " AT TIME ZONE ", zone, ")"]
+    text = ["CAST(", local, " AS VARCHAR)"]
+
+    if offset == false do
+      {:ok, text}
+    else
+      utc = ["(", value, " AT TIME ZONE 'UTC')"]
+      stored = if offset == true, do: [], else: [" OR NOT ", offset]
+
+      {:ok,
+       [
+         ["(", text, " || CASE WHEN NOT isfinite(", value, ")", stored, " THEN ''"],
+         [" ELSE CASE WHEN ", local, " < ", utc, " THEN '-' ELSE '+' END"],
+         " || REPLACE(strftime(TIMESTAMP '2000-01-01'",
+         [" + TO_MINUTES(CAST(ABS(date_diff('minute', ", utc, ", ", local, ")) AS INTEGER))"],
+         ", '%H:%M'), ':00', '') END)"
+       ]}
+    end
+  end
+
+  # Text with a zone or an offset after its time names an instant by itself.
+  def render_computed_value(
+        %{
+          __struct__: Selecto.Dialect.ComputedValue,
+          operation: :text_instant,
+          expression: value,
+          path: [zone]
+        },
+        _selecto
+      ) do
+    {:ok,
+     [
+       ["(CASE WHEN regexp_matches(CAST(", value, " AS VARCHAR), ':[0-9.]+ *([A-Za-z]|[+-])')"],
+       [" THEN CAST(", value, " AS TIMESTAMPTZ)"],
+       [" ELSE CAST(", value, " AS TIMESTAMP) AT TIME ZONE ", zone, " END)"]
+     ]}
   end
 
   def render_computed_value(fragment, _selecto),

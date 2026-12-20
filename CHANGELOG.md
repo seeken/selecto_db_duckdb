@@ -11,6 +11,16 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   [EEF-CVE-2026-137152](https://osv.dev/vulnerability/EEF-CVE-2026-137152): a long
   text could stall the parser. A host's own lock file decides for the host, so
   update `decimal` there too.
+- Breaking: updates and deletes compare dates and times as reads do, so they choose the rows that
+  a read of the same filter shows: values without an offset in the zone of the
+  enforced query, else the host's or the session's, and epoch columns with fractions
+  of a second. See the changelog of selecto, and review deletes. Text such as
+  `2026-01-12T00:00`, `2026-01-12 00:00:00 UTC` and `2026-01-12T24:00:00`, which
+  DuckDB's own cast read, is refused in these filters, as in reads.
+- Results change outside UTC: a `utc_datetime` literal or cast in a computed value
+  is a `TIMESTAMPTZ`, so it names the same instant in every session. A column
+  that the domain does not declare as `storage: :naive_utc` but that is a
+  `TIMESTAMP` is read as UTC in expressions.
 - Support `date_trunc` (`Selecto.Expr.date_trunc/2`) and JSON path existence
   (`Selecto.Expr.json_path_exists/2`). A number in the path names an array element
   or an object key, whichever the value there has. A wildcard or a negative index

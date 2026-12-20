@@ -1,6 +1,7 @@
 defmodule SelectoDBDuckDB.WriteCompiler do
   @moduledoc false
 
+  alias Selecto.SQL.TypedParam
   alias Selecto.Write.{Batch, Command, Error, Preview}
 
   @spec preview(Command.t() | Batch.t(), keyword()) ::
@@ -145,6 +146,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
   def compile_predicate({:in, {:field, field}, values}, opts, offset)
       when is_list(values) and values != [] do
+    opts = with_known_zone(opts, values)
+
     values
     |> Enum.reduce_while({:ok, [], [], offset}, fn value, {:ok, texts, params, next} ->
       case compile_value(value, opts, next) do
@@ -196,11 +199,34 @@ defmodule SelectoDBDuckDB.WriteCompiler do
      )}
   end
 
+  # Asks once for all the values of a list.
+  defp with_known_zone(opts, values) do
+    with true <- Enum.any?(values, &match?({:literal, %TypedParam{cast: :session_instant}}, &1)),
+         {:ok, session_zone} <- Keyword.fetch(opts, :session_zone) do
+      zone = session_zone.()
+      Keyword.put(opts, :session_zone, fn -> zone end)
+    else
+      _not_needed -> opts
+    end
+  end
+
   @doc false
   def compile_value(value, opts \\ [], offset \\ 0)
 
   def compile_value({:literal, {:system, :now}}, _opts, _offset),
     do: {:ok, %{text: "CURRENT_TIMESTAMP", params: []}}
+
+  # A reading in the session's zone binds as the instant that a read binds.
+  def compile_value({:literal, %TypedParam{cast: :session_instant} = typed}, opts, offset) do
+    case Keyword.fetch(opts, :session_zone) do
+      {:ok, session_zone} ->
+        with {:ok, zone} <- session_zone.(),
+             do: parameter(TypedParam.instant(typed, zone), offset)
+
+      :error ->
+        parameter(typed, offset)
+    end
+  end
 
   def compile_value({:literal, value}, _opts, offset), do: parameter(value, offset)
 
@@ -811,6 +837,17 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp duckdb_type(type) when type in [:utc_datetime, "utc_datetime"], do: "TIMESTAMPTZ"
   defp duckdb_type(type) when type in [:uuid, "uuid", :binary_id, "binary_id"], do: "UUID"
   defp duckdb_type(_type), do: nil
+
+  defp parameter(%TypedParam{cast: :decimal, value: value} = typed, offset) do
+    with {:ok, compiled} <- parameter(value, offset) do
+      {:ok, %{compiled | text: typed |> TypedParam.sql(compiled.text) |> IO.iodata_to_binary()}}
+    end
+  end
+
+  defp parameter(%TypedParam{value: value} = typed, offset) do
+    placeholder = SelectoDBDuckDB.Adapter.parameter_placeholder(offset + 1, typed)
+    {:ok, %{text: typed |> TypedParam.sql(placeholder) |> IO.iodata_to_binary(), params: [value]}}
+  end
 
   defp parameter(value, offset) do
     text = SelectoDBDuckDB.Adapter.parameter_placeholder(offset + 1, value)
