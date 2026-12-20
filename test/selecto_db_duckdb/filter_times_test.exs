@@ -34,7 +34,11 @@ defmodule SelectoDBDuckDB.FilterTimesTest do
       end
 
       test "updates and deletes change the rows that the filter reads", ctx do
-        for field <- @fields, {name, value} <- values(), filter <- filters(field, value) do
+        for field <- @fields,
+            {name, value} <- values(),
+            # The column holds whole seconds: a part of one is refused.
+            field != "seconds" or name not in [:fraction, :naive],
+            filter <- filters(field, value) do
           query = Selecto.filter(ctx.query, filter)
           shown = read(query)
 
@@ -42,6 +46,17 @@ defmodule SelectoDBDuckDB.FilterTimesTest do
             assert {name, filter, operation, write(ctx, operation, query)} ==
                      {name, filter, operation, shown}
           end
+        end
+      end
+
+      test "a time with a part of a second is refused on a column of seconds", ctx do
+        for name <- [:fraction, :naive], filter <- filters("seconds", values()[name]) do
+          assert {name, filter, {:error, %Selecto.Error{}}} =
+                   {name, filter,
+                    ctx.query
+                    |> Selecto.filter(filter)
+                    |> Selecto.select(["id"])
+                    |> Selecto.execute()}
         end
       end
 
