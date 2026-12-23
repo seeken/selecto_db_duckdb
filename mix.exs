@@ -1,7 +1,7 @@
 defmodule SelectoDBDuckDB.MixProject do
   use Mix.Project
 
-  @selecto_ref "67db2b35426484f89148e2fe2f1897b244798c94"
+  @selecto_ref "96d2336640c5f26c3a182203c8029268467e6f26"
   @version "0.5.0"
   @source_url "https://github.com/seeken/selecto_db_duckdb"
 
