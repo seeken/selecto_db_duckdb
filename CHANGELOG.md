@@ -4,6 +4,15 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Breaking: dates and times come back as Elixir values, as from the other adapters,
+  in reads, streams and the rows that a portable write returns, also inside lists,
+  structs, maps and unions. Before: `{2026, 12, 7}` and
+  `{{2026, 12, 7}, {10, 11, 12, 500}}`. After: `~D[2026-12-07]` and
+  `~N[2026-12-07 10:11:12.000500]`; a TIMESTAMPTZ is a `DateTime` in UTC. The
+  fraction of the driver's tuple was in the unit of the column's type, so half a
+  second read as `500` from a TIMESTAMP_MS. `TIME '24:00:00'` fails the read, as on
+  PostgreSQL. A returned date that a write graph binds to a text column is stored as
+  its ISO text; the write failed before.
 - Security: a foreign key guard with `presence: :optional` refuses a key that names
   another tenant's row and takes one that names none, for rows that share the key of
   the row they refer to. Before, such a guard was unknown.

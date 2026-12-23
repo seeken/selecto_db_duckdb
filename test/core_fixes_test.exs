@@ -102,8 +102,8 @@ defmodule SelectoDBDuckDB.CoreFixesTest do
                []
              )
 
-    %{rows: [[{year, month, day}]]} = result
-    today = Date.new!(year, month, day) |> Date.to_iso8601()
+    %{rows: [[%Date{} = today]]} = result
+    today = Date.to_iso8601(today)
 
     base =
       base(conn, domain(:date))

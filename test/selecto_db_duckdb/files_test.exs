@@ -65,7 +65,7 @@ defmodule SelectoDBDuckDB.FilesTest do
     assert rows!(c, "SELECT * FROM " <> relation <> " ORDER BY id") ==
              rows!(c, "SELECT * FROM sales ORDER BY id")
 
-    assert [[1, "east", amount, big, {2026, 12, 7}, "it's"] | _] =
+    assert [[1, "east", amount, big, ~D[2026-12-07], "it's"] | _] =
              rows!(c, "SELECT * FROM " <> relation <> " ORDER BY id")
 
     assert amount == Decimal.new("99999999.99")

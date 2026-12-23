@@ -15,11 +15,13 @@ defmodule SelectoDBDuckDB.DecimalReturning do
   # `typeof` is a constant, so DuckDB folds the test away for other columns.
   # Each affected value is rebuilt from the text, checked against the
   # driver's low 32 bits, and returned in the driver's own
-  # `{unscaled, width, scale}` shape. Names in the SQL are the command's
+  # `{unscaled, width, scale}` shape. Dates and times are returned as the values
+  # that reads return. Names in the SQL are the command's
   # own column names, quoted with the adapter's quoting; `RETURNING *` uses
   # `COLUMNS(*)`.
 
   alias Selecto.Write.Error
+  alias SelectoDBDuckDB.{DecimalRead, TypeText}
 
   @narrow 10..18
 
@@ -96,9 +98,12 @@ defmodule SelectoDBDuckDB.DecimalReturning do
     columns
     |> Enum.zip(types)
     |> Enum.flat_map(fn {column, type} ->
-      case Map.get_lazy(memo, type, fn -> classify(type) end) do
-        {:fix, width, scale} -> if scalar_decimal?(type), do: [{column, {width, scale}}], else: []
-        _ -> []
+      case Map.get_lazy(memo, type, fn -> {classify(type), nil} end) do
+        {{:fix, width, scale}, _times} ->
+          if scalar_decimal?(type), do: [{column, {width, scale}}], else: []
+
+        _ ->
+          []
       end
     end)
     |> Map.new()
@@ -135,11 +140,11 @@ defmodule SelectoDBDuckDB.DecimalReturning do
   defp rebuild_row([], [], [], memo, acc), do: {:ok, Enum.reverse(acc), memo}
 
   defp rebuild_row([value | values], [type | types], [text | texts], memo, acc) do
-    {class, memo} = class_of(type, memo)
+    {{class, times}, memo} = class_of(type, memo)
 
-    case fix(value, class, text) do
-      {:ok, value} -> rebuild_row(values, types, texts, memo, [value | acc])
-      {:error, _reason} = error -> error
+    with {:ok, value} <- fix(value, class, text),
+         {:ok, value} <- times(value, times) do
+      rebuild_row(values, types, texts, memo, [value | acc])
     end
   end
 
@@ -150,9 +155,25 @@ defmodule SelectoDBDuckDB.DecimalReturning do
         {class, memo}
 
       _ ->
-        class = classify(type)
+        class = {classify(type), time_type(type)}
         {class, Map.put(memo, type, class)}
     end
+  end
+
+  # The tree that decodes the dates and times of a type; nil when it holds none.
+  defp time_type(type) do
+    with {:ok, tree} <- TypeText.parse(type),
+         true <- TypeText.time?(tree) do
+      TypeText.without_decimals(tree)
+    else
+      _ -> nil
+    end
+  end
+
+  defp times(value, nil), do: {:ok, value}
+
+  defp times(value, type) do
+    with :error <- DecimalRead.decode(value, type), do: {:error, :value_mismatch}
   end
 
   defp fix(value, :keep, _text), do: {:ok, value}
@@ -365,6 +386,15 @@ defmodule SelectoDBDuckDB.DecimalReturning do
     defp fits?(unscaled, unquote(width)),
       do:
         unscaled > -unquote(Integer.pow(10, width)) and unscaled < unquote(Integer.pow(10, width))
+  end
+
+  defp refusal(:value_mismatch) do
+    {:error,
+     Error.new(
+       :unsupported_returning,
+       "DuckDB returned a value that its column's type has no Elixir value for",
+       details: %{adapter: :duckdb, reason: :unreadable_driver_value, detail: :value_mismatch}
+     )}
   end
 
   defp refusal(reason) do

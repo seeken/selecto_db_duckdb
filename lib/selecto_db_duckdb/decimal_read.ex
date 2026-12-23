@@ -20,12 +20,13 @@ defmodule SelectoDBDuckDB.DecimalRead do
   #
   #    The cast is exact; DuckDB keeps the inner query's row order.
   #
-  # Every DECIMAL value is then returned as a Decimal with the type's scale,
-  # decided by the column's type, never by a value's shape. Statements other
+  # Every DECIMAL value is then returned as a Decimal with the type's scale, and
+  # every date and time as its Elixir value (SelectoDBDuckDB.TimeValue), decided
+  # by the column's type, never by a value's shape. Statements other
   # than queries (DDL, DML with or without RETURNING, PRAGMA, ...) run
   # unchanged; DESCRIBE refusing a WITH statement's text marks it as one.
 
-  alias SelectoDBDuckDB.{SQLText, TypeText}
+  alias SelectoDBDuckDB.{SQLText, TimeValue, TypeText}
 
   defstruct kind: :read, sql: nil, columns: [], decoders: [], decode?: false, reason: nil
 
@@ -103,7 +104,7 @@ defmodule SelectoDBDuckDB.DecimalRead do
 
   # Each column: its name, the type it is read as (`widened`, nil when the
   # described type is read as it is) and the tree that decodes its values
-  # (nil when it holds no DECIMAL).
+  # (nil when it holds no DECIMAL, date or time).
   defp classify_columns(described) do
     Enum.reduce_while(described, {:ok, []}, fn {name, text}, {:ok, acc} ->
       case classify(text) do
@@ -133,7 +134,8 @@ defmodule SelectoDBDuckDB.DecimalRead do
             refusal(:unparsed_type)
 
           true ->
-            {:ok, rendered, if(TypeText.decimal?(widened), do: widened)}
+            {:ok, rendered,
+             if(TypeText.decimal?(widened) or TypeText.time?(widened), do: widened)}
         end
 
       :error ->
@@ -223,7 +225,9 @@ defmodule SelectoDBDuckDB.DecimalRead do
   @doc false
   def decode(nil, _type), do: {:ok, nil}
   def decode(value, {:decimal, width, scale}), do: decimal(value, width, scale)
-  def decode(value, {:other, _text}), do: {:ok, value}
+
+  def decode(value, {:other, text}),
+    do: if(TimeValue.time_type?(text), do: TimeValue.decode(value, text), else: {:ok, value})
 
   def decode(values, {:list, type}) when is_list(values), do: decode_list(values, type, [])
 
@@ -317,6 +321,16 @@ defmodule SelectoDBDuckDB.DecimalRead do
   defp suspect?(_value), do: false
 
   @doc false
+  def refusal(:value_mismatch) do
+    {:error,
+     Selecto.Error.query_error(
+       "DuckDB returned a value that its column's type has no Elixir value for",
+       nil,
+       [],
+       %{adapter: :duckdb, reason: :unreadable_driver_value, detail: :value_mismatch}
+     )}
+  end
+
   def refusal(reason) do
     {:error,
      Selecto.Error.query_error(

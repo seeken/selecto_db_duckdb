@@ -120,7 +120,7 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
              "c" => {150, 9, 2},
              "d" => {{2_147_483_648, 0}, 20, 2},
              "l" => [{2_147_483_648, 12, 2}, nil],
-             "day" => {2026, 12, 7}
+             "day" => ~D[2026-12-07]
            }
 
     assert {:ok, %{rows: [row]}} =
@@ -418,11 +418,9 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
   end
 
   test "a VARCHAR graph child never receives a date as a decimal", %{connection: c} do
-    # Binding a DATE into a VARCHAR field fails, as on the base adapter.
-    assert {:error, %Selecto.Write.Error{type: :execution_failed}} =
-             bind_child(c, "d", "DATE", "DATE '2026-12-07'", "VARCHAR", nil)
-
-    assert rows(c, "SELECT count(*) FROM chi") == [[0]]
+    # A returned date is written as a date given by the caller is.
+    assert {:ok, _} = bind_child(c, "d", "DATE", "DATE '2026-12-07'", "VARCHAR", nil)
+    assert rows(c, "SELECT v FROM chi") == [["2026-12-07"]]
 
     # A returned narrow decimal reaches a VARCHAR child as its exact value.
     assert {:ok, _} = bind_child(c, "k", "DECIMAL(12,2)", "21474836.48", "VARCHAR", nil)

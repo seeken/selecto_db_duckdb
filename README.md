@@ -119,7 +119,12 @@ A query with no DECIMAL of width 10 to 18 then runs unchanged. Otherwise it
 runs inside a projection that casts each such column to the same type with
 those DECIMALs widened to width 38. The cast is exact, and the projection
 keeps the query's column names and row order. Values are decoded by their
-column's type, never by their shape. `avg` of a DECIMAL is a DOUBLE in
+column's type, never by their shape. Dates and times are decoded in the same way:
+a DATE is a `Date`, a TIME a `Time`, a TIMESTAMP (also `_S`, `_MS` and `_NS`) a
+`NaiveDateTime` and a TIMESTAMPTZ a `DateTime` in UTC, all with microseconds. The
+digits of a TIMESTAMP_NS beyond that are dropped, as in DuckDB's own cast to
+TIMESTAMP. `TIME '24:00:00'`, which Elixir has no value for, fails the read. INTERVAL
+and TIMETZ values keep the driver's form. `avg` of a DECIMAL is a DOUBLE in
 DuckDB and stays one.
 
 Statements that are not queries run unchanged and keep the driver's values.
@@ -142,15 +147,18 @@ A returned STRUCT, MAP or UNION column whose type holds a DECIMAL of width 10
 to 18 is walked by that type. If it holds a non-NULL such DECIMAL (of any
 size), the write is refused with `:unsupported_returning` and rolled back;
 leave the column out of `RETURNING` or widen the DECIMAL. NULL DECIMALs and
-everything else in it, dates and intervals included, are returned as the
-driver gives them. If the adapter cannot parse the column's type text, it
+everything else in it are returned: dates and times as a read returns them, any
+other value as the driver gives it. If the adapter cannot parse the column's type text, it
 refuses any value holding a 3-tuple of DECIMAL shape, which also refuses a
 DATE in October to December or an INTERVAL of 10 to 18 days.
 
+Returned dates and times have the Elixir values of a read. A returned DECIMAL keeps
+the driver's `{unscaled, width, scale}`.
+
 A guarded write re-reads the written rows by their exact key. A graph child
 binds its parent's exact returned key: values of columns whose type is a
-DECIMAL of width 10 to 18 are bound as `Decimal`, and no other value is
-converted. A returned DECIMAL of width 19 to 38 bound into a child field with
+DECIMAL of width 10 to 18 are bound as `Decimal`, dates and times as the values
+that the write returned, and no other value is converted. A returned DECIMAL of width 19 to 38 bound into a child field with
 no declared type fails with `:execution_failed`; declare the field decimal. A
 driver tuple of width 10 to 18 passed as the value of a field declared decimal
 is still refused with `:invalid_value`, since the adapter cannot tell whether

@@ -13,6 +13,8 @@ defmodule SelectoDBDuckDB.TypeText do
   #
   # render/1 writes a tree back as type text DuckDB accepts in a CAST.
 
+  alias SelectoDBDuckDB.TimeValue
+
   @narrow 10..18
 
   @doc "Widths of DECIMAL Duckdbex 0.3.21 truncates to their low 32 bits."
@@ -42,6 +44,24 @@ defmodule SelectoDBDuckDB.TypeText do
   @doc "Whether the tree holds any DECIMAL."
   def decimal?({:decimal, _width, _scale}), do: true
   def decimal?(type), do: Enum.any?(children(type), &decimal?/1)
+
+  @doc "Whether the tree holds a date or a time that has an Elixir value."
+  def time?({:decimal, _width, _scale}), do: false
+  def time?({:other, name}), do: TimeValue.time_type?(name)
+  def time?(type), do: Enum.any?(children(type), &time?/1)
+
+  @doc "The tree with each DECIMAL as a type whose values are left as they are."
+  def without_decimals({:decimal, _width, _scale}), do: {:other, "DECIMAL"}
+  def without_decimals({:list, type}), do: {:list, without_decimals(type)}
+  def without_decimals({:array, type, size}), do: {:array, without_decimals(type), size}
+
+  def without_decimals({kind, fields}) when kind in [:struct, :union],
+    do: {kind, Enum.map(fields, fn {name, type} -> {name, without_decimals(type)} end)}
+
+  def without_decimals({:map, key, value}),
+    do: {:map, without_decimals(key), without_decimals(value)}
+
+  def without_decimals({:other, _text} = type), do: type
 
   defp children({:list, type}), do: [type]
   defp children({:array, type, _size}), do: [type]

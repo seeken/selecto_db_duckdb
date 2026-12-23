@@ -85,7 +85,7 @@ defmodule SelectoDBDuckDB.NativeExpressionsTest do
 
     assert [["00701", "00701", "00701", 701, decimal, date]] = rows(query)
     assert Decimal.equal?(decimal, "1.5")
-    assert date == {2026, 3, 8}
+    assert date == ~D[2026-03-08]
   end
 
   test "a JSON path exists through keys and indexes; other JSON operations refuse", context do

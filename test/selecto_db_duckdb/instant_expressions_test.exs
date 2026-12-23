@@ -618,10 +618,8 @@ defmodule SelectoDBDuckDB.InstantExpressionsTest do
   defp offset(<<hours::binary-size(3), minutes::binary>>), do: hours <> ":" <> minutes
 
   # DuckDB returns dates and timestamps as tuples, in UTC when they have a zone.
-  defp utc({{year, month, day}, {hour, minute, second, _microsecond}}),
-    do: DateTime.new!(Date.new!(year, month, day), Time.new!(hour, minute, second))
-
-  defp utc({year, month, day}), do: Date.new!(year, month, day)
+  defp utc(%NaiveDateTime{} = time), do: time |> DateTime.from_naive!("Etc/UTC") |> utc()
+  defp utc(%DateTime{} = time), do: DateTime.truncate(time, :second)
   defp utc(value), do: value
 
   defp domain do
