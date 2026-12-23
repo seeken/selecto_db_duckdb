@@ -15,7 +15,7 @@ defmodule SelectoDBDuckDB.Adapter do
   alias Selecto.SQL.TypedParam
   alias Selecto.Write.{Batch, Command, Error, Graph, Preview, Result}
   alias Selecto.Write.Graph.Materializer
-  alias SelectoDBDuckDB.{DecimalRead, Driver, WriteCompiler}
+  alias SelectoDBDuckDB.{DecimalRead, Driver, TypeText, WriteCompiler}
 
   @missing_dependency {:adapter_dependency_missing, :duckdbex}
   @transaction_depth_key {__MODULE__, :transaction_depth}
@@ -458,41 +458,24 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
-  # Children bind returned values from `bindings`, where the values of
-  # columns DecimalReturning typed as a scalar DECIMAL of width 10 to 18
-  # (exact after its rebuild) are Decimal structs: the write compiler refuses
-  # such driver tuples because a read could have truncated them. `results`
-  # keeps the driver shape for the caller.
   defp execute_graph(connection, graph, opts) do
     graph.nodes
-    |> Enum.reduce_while({:ok, %{}, %{}, 0, []}, fn node,
-                                                    {:ok, results, bindings, affected_rows,
-                                                     strategies} ->
-      with {:ok, materialized} <- Materializer.materialize_node(node, bindings),
+    |> Enum.reduce_while({:ok, %{}, 0, []}, fn node, {:ok, results, affected_rows, strategies} ->
+      with {:ok, materialized} <- Materializer.materialize_node(node, results),
            {:ok, node_results, node_affected} <-
              execute_graph_node(connection, materialized, opts) do
         node_results =
           Map.new(node_results, fn {row_id, result} -> {{node.id, row_id}, result} end)
 
-        next_bindings =
-          Map.merge(
-            bindings,
-            Map.new(node_results, fn {key, {result, exact}} ->
-              {key, SelectoDBDuckDB.DecimalReturning.bindable(result, exact)}
-            end)
-          )
-
-        node_results = Map.new(node_results, fn {key, {result, _exact}} -> {key, result} end)
-
         {:cont,
-         {:ok, Map.merge(results, node_results), next_bindings, affected_rows + node_affected,
+         {:ok, Map.merge(results, node_results), affected_rows + node_affected,
           strategies ++ [{node.id, :ordered_fallback}]}}
       else
         {:error, _} = error -> {:halt, error}
       end
     end)
     |> case do
-      {:ok, results, _bindings, affected_rows, strategies} ->
+      {:ok, results, affected_rows, strategies} ->
         {:ok,
          %Result{
            operation: :graph,
@@ -512,14 +495,10 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
-  # Row results are `{result, exact_decimals}`; see execute_graph/3.
   defp execute_graph_node(connection, node, opts) do
     with {:ok, row_results, affected_rows} <- execute_graph_rows(connection, node.rows, opts),
          {:ok, cleanup} <-
-           Materializer.delete_missing_command(
-             node,
-             Map.new(row_results, fn {row_id, {result, _exact}} -> {row_id, result} end)
-           ),
+           Materializer.delete_missing_command(node, row_results),
          {:ok, cleanup_affected} <- execute_graph_cleanup(connection, cleanup, opts) do
       {:ok, row_results, affected_rows + cleanup_affected}
     end
@@ -527,10 +506,9 @@ defmodule SelectoDBDuckDB.Adapter do
 
   defp execute_graph_rows(connection, rows, opts) do
     Enum.reduce_while(rows, {:ok, %{}, 0}, fn row, {:ok, results, affected_rows} ->
-      case run_write_command(connection, row.command, opts) do
-        {:ok, result, exact} ->
-          {:cont,
-           {:ok, Map.put(results, row.id, {result, exact}), affected_rows + result.affected_rows}}
+      case execute_write_command(connection, row.command, opts) do
+        {:ok, result} ->
+          {:cont, {:ok, Map.put(results, row.id, result), affected_rows + result.affected_rows}}
 
         {:error, _} = error ->
           {:halt, error}
@@ -548,13 +526,6 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   defp execute_write_command(connection, command, opts) do
-    with {:ok, result, _exact} <- run_write_command(connection, command, opts),
-         do: {:ok, result}
-  end
-
-  # Also returns the columns DecimalReturning typed as a scalar DECIMAL of
-  # width 10 to 18, for graph bindings.
-  defp run_write_command(connection, command, opts) do
     with {:ok, statement} <- WriteCompiler.compile(command, opts),
          {:ok, query_result} <- execute_guarded_statement(connection, command, statement, opts),
          {:ok, affected_rows} <- enforce_cardinality(command, query_result) do
@@ -564,7 +535,7 @@ defmodule SelectoDBDuckDB.Adapter do
          affected_rows: affected_rows,
          rows: result_rows(command, query_result),
          metadata: %{dialect: :duckdb}
-       }, Map.get(query_result, :exact_decimals, %{})}
+       }}
     else
       {:error, %Error{} = error} -> {:error, error}
       {:error, reason} -> {:error, write_error(:execution_failed, reason)}
@@ -607,8 +578,14 @@ defmodule SelectoDBDuckDB.Adapter do
   defp execute_returning(connection, returned, statement, opts) do
     {text, plan} = SelectoDBDuckDB.DecimalReturning.returning(statement.text, returned)
 
-    with {:ok, result} <- execute(connection, text, statement.params, opts) do
-      SelectoDBDuckDB.DecimalReturning.finish_returning(result, plan)
+    case execute(connection, text, statement.params, opts) do
+      {:ok, result} ->
+        SelectoDBDuckDB.DecimalReturning.finish_returning(result, plan)
+
+      {:error, reason} = error ->
+        if TypeText.infinity_error?(reason),
+          do: SelectoDBDuckDB.DecimalReturning.refusal(:infinite_time),
+          else: error
     end
   end
 
@@ -916,9 +893,12 @@ defmodule SelectoDBDuckDB.Adapter do
   defp execute_query(connection, query, params) do
     run = &Driver.query(connection, &1, &2)
 
-    with {:ok, plan} <- DecimalRead.plan(query, params, run),
-         {:ok, result} <- run.(plan.sql, params) do
-      DecimalRead.finish(result, plan)
+    with {:ok, plan} <- DecimalRead.plan(query, params, run) do
+      case run.(plan.sql, params) do
+        {:ok, result} -> DecimalRead.finish(result, plan)
+        {:error, reason} when plan.kind == :read -> DecimalRead.error(reason)
+        error -> error
+      end
     end
   end
 

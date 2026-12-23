@@ -36,7 +36,7 @@ defmodule SelectoDBDuckDB.DecimalParameterTest do
       Selecto.SQL.Params.finalize(
         [
           "SELECT COUNT(*) FROM decimals WHERE value = ",
-          {:param, Decimal.new("9999999999999999999999999999999999.0001")}
+          {:param, exact("9999999999999999999999999999999999.0001")}
         ],
         adapter: Adapter
       )
@@ -46,4 +46,7 @@ defmodule SelectoDBDuckDB.DecimalParameterTest do
     assert_raise ArgumentError, fn -> Adapter.parameter_placeholder(1, Decimal.new("1e38")) end
     assert_raise ArgumentError, fn -> Adapter.parameter_placeholder(1, Decimal.new("NaN")) end
   end
+
+  # Decimal reads text of more than 34 digits only on request.
+  defp exact(text), do: Decimal.new(text, max_digits: :infinity)
 end

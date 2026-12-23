@@ -159,7 +159,9 @@ defmodule SelectoDBDuckDB.DecimalRound3Test do
         sql!(c, "DELETE FROM d")
         sql!(c, "DELETE FROM parents")
 
-        assert {:ok, %{rows: [%{"v" => {_unscaled, @width, @scale}}]}} =
+        exact = Decimal.new(text)
+
+        assert {:ok, %{rows: [%{"v" => ^exact}]}} =
                  Adapter.execute_write_unsafe(c, key_graph(text, guarded), [])
 
         assert rows(c, "SELECT CAST(v AS VARCHAR) FROM parents") == [[text]]

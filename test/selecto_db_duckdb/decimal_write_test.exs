@@ -38,11 +38,7 @@ defmodule SelectoDBDuckDB.DecimalWriteTest do
 
         assert stored(c, 1) == expected, inspect({text, value, scale})
 
-        if width > 18 or
-             abs(Decimal.to_integer(Decimal.mult(dec(expected), dec("1e#{scale}")))) <
-               2_147_483_648 do
-          assert Decimal.equal?(decoded(returned), dec(expected))
-        end
+        assert returned == dec(expected)
       end
     end
 
@@ -105,7 +101,7 @@ defmodule SelectoDBDuckDB.DecimalWriteTest do
     assert {:ok, %Result{rows: [%{"v" => returned}]}} =
              Adapter.execute_write_unsafe(c, update, [])
 
-    assert Decimal.equal?(decoded(returned), dec("0.0001"))
+    assert returned == dec("0.0001")
     assert stored(c, 1) == "0.0001"
 
     for {id, value} <- [{1, "-12.3456"}, {2, "0.0001"}] do
@@ -566,10 +562,4 @@ defmodule SelectoDBDuckDB.DecimalWriteTest do
   end
 
   defp stored(c, id), do: scalar(c, "SELECT CAST(v AS VARCHAR) FROM d WHERE id=#{id}")
-
-  defp decoded({{low, high}, _width, scale}),
-    do: Decimal.new(if(high < 0, do: -1, else: 1), abs(high * Integer.pow(2, 64) + low), -scale)
-
-  defp decoded({coef, _width, scale}),
-    do: Decimal.new(if(coef < 0, do: -1, else: 1), abs(coef), -scale)
 end

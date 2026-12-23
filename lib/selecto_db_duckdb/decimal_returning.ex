@@ -13,10 +13,11 @@ defmodule SelectoDBDuckDB.DecimalReturning do
   # and, when that type may hold a DECIMAL of width 10-19, DuckDB's exact
   # text of the value.
   # `typeof` is a constant, so DuckDB folds the test away for other columns.
-  # Each affected value is rebuilt from the text, checked against the
-  # driver's low 32 bits, and returned in the driver's own
-  # `{unscaled, width, scale}` shape. Dates and times are returned as the values
-  # that reads return. Names in the SQL are the command's
+  # Each affected value is rebuilt from the text and checked against the
+  # driver's low 32 bits. Every value is then returned as a read returns it
+  # (DecimalRead.decode/2). The text column also fails the statement for an
+  # infinite date or time, which the driver cannot return
+  # (TypeText.infinity_error/0). Names in the SQL are the command's
   # own column names, quoted with the adapter's quoting; `RETURNING *` uses
   # `COLUMNS(*)`.
 
@@ -47,7 +48,11 @@ defmodule SelectoDBDuckDB.DecimalReturning do
   end
 
   defp text_of(column) do
-    "CASE WHEN typeof(" <>
+    "CASE WHEN " <>
+      TypeText.infinite_text("typeof(" <> column <> ")", column) <>
+      " THEN " <>
+      TypeText.infinity_error() <>
+      " WHEN typeof(" <>
       column <> ") LIKE '%DECIMAL(1_,%' THEN CAST(" <> column <> " AS VARCHAR) END"
   end
 
@@ -72,16 +77,8 @@ defmodule SelectoDBDuckDB.DecimalReturning do
         end
       end)
       |> case do
-        {:ok, rows, memo} ->
-          columns = Enum.take(columns, width)
-
-          {:ok,
-           result
-           |> Map.merge(%{rows: Enum.reverse(rows), columns: columns})
-           |> Map.put(
-             :exact_decimals,
-             exact_decimals(columns, first_types(result.rows, width), memo)
-           )}
+        {:ok, rows, _memo} ->
+          {:ok, %{result | rows: Enum.reverse(rows), columns: Enum.take(columns, width)}}
 
         error ->
           error
@@ -89,61 +86,13 @@ defmodule SelectoDBDuckDB.DecimalReturning do
     end
   end
 
-  defp first_types([row | _rows], width), do: row |> Enum.drop(width) |> Enum.take(width)
-  defp first_types([], _width), do: []
-
-  # Columns whose type (from `typeof`, the same in every row) is a scalar
-  # DECIMAL of width 10-18: column name => {width, scale}.
-  defp exact_decimals(columns, types, memo) do
-    columns
-    |> Enum.zip(types)
-    |> Enum.flat_map(fn {column, type} ->
-      case Map.get_lazy(memo, type, fn -> {classify(type), nil} end) do
-        {{:fix, width, scale}, _times} ->
-          if scalar_decimal?(type), do: [{column, {width, scale}}], else: []
-
-        _ ->
-          []
-      end
-    end)
-    |> Map.new()
-  end
-
-  defp scalar_decimal?(type), do: not String.ends_with?(type, "]")
-
-  @doc """
-  A graph result for binding into child rows: the values of the columns
-  finish_returning/2 typed as a scalar DECIMAL of width 10-18 (`exact`, its
-  `:exact_decimals`) become Decimal structs. Nothing else is converted.
-  """
-  def bindable(%Selecto.Write.Result{rows: rows} = result, exact)
-      when is_list(rows) and map_size(exact) > 0 do
-    %{result | rows: Enum.map(rows, &bindable_row(&1, exact))}
-  end
-
-  def bindable(result, _exact), do: result
-
-  defp bindable_row(row, exact) when is_map(row) do
-    Map.new(row, fn {column, value} ->
-      case {Map.get(exact, column), value} do
-        {{width, scale}, {unscaled, width, scale}} when is_integer(unscaled) ->
-          {column, Decimal.new(if(unscaled < 0, do: -1, else: 1), abs(unscaled), -scale)}
-
-        _ ->
-          {column, value}
-      end
-    end)
-  end
-
-  defp bindable_row(row, _exact), do: row
-
   defp rebuild_row([], [], [], memo, acc), do: {:ok, Enum.reverse(acc), memo}
 
   defp rebuild_row([value | values], [type | types], [text | texts], memo, acc) do
-    {{class, times}, memo} = class_of(type, memo)
+    {{class, tree}, memo} = class_of(type, memo)
 
     with {:ok, value} <- fix(value, class, text),
-         {:ok, value} <- times(value, times) do
+         {:ok, value} <- decode(value, tree) do
       rebuild_row(values, types, texts, memo, [value | acc])
     end
   end
@@ -155,25 +104,25 @@ defmodule SelectoDBDuckDB.DecimalReturning do
         {class, memo}
 
       _ ->
-        class = {classify(type), time_type(type)}
+        class = {classify(type), tree(type)}
         {class, Map.put(memo, type, class)}
     end
   end
 
-  # The tree that decodes the dates and times of a type; nil when it holds none.
-  defp time_type(type) do
+  # The tree that decodes the values of a type; nil when the driver's are right.
+  defp tree(type) do
     with {:ok, tree} <- TypeText.parse(type),
-         true <- TypeText.time?(tree) do
-      TypeText.without_decimals(tree)
+         true <- TypeText.decimal?(tree) or TypeText.time?(tree) or TypeText.huge?(tree) do
+      tree
     else
       _ -> nil
     end
   end
 
-  defp times(value, nil), do: {:ok, value}
+  defp decode(value, nil), do: {:ok, value}
 
-  defp times(value, type) do
-    with :error <- DecimalRead.decode(value, type), do: {:error, :value_mismatch}
+  defp decode(value, tree) do
+    with :error <- DecimalRead.decode(value, tree), do: {:error, :value_mismatch}
   end
 
   defp fix(value, :keep, _text), do: {:ok, value}
@@ -307,7 +256,7 @@ defmodule SelectoDBDuckDB.DecimalReturning do
     with {:ok, unscaled} <- parse_decimal(number, scale),
          true <- fits?(unscaled, width),
          true <- low_bits(unscaled) == truncated do
-      {:ok, {unscaled, width, scale}, rest}
+      {:ok, Decimal.new(if(unscaled < 0, do: -1, else: 1), abs(unscaled), -scale), rest}
     else
       _ -> :error
     end
@@ -388,7 +337,18 @@ defmodule SelectoDBDuckDB.DecimalReturning do
         unscaled > -unquote(Integer.pow(10, width)) and unscaled < unquote(Integer.pow(10, width))
   end
 
-  defp refusal(:value_mismatch) do
+  @doc "The refusal of a write that would return an infinite date or time."
+  def refusal(:infinite_time) do
+    {:error,
+     Error.new(
+       :unsupported_returning,
+       "DuckDB would return an infinite date or time, which Elixir has no value for; " <>
+         "leave the column out of RETURNING",
+       details: %{adapter: :duckdb, reason: :unreadable_driver_value, detail: :infinite_time}
+     )}
+  end
+
+  def refusal(:value_mismatch) do
     {:error,
      Error.new(
        :unsupported_returning,
@@ -397,7 +357,7 @@ defmodule SelectoDBDuckDB.DecimalReturning do
      )}
   end
 
-  defp refusal(reason) do
+  def refusal(reason) do
     {:error,
      Error.new(
        :unsupported_returning,

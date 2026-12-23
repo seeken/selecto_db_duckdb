@@ -58,7 +58,10 @@ defmodule SelectoDBDuckDB.RowStream do
         end
 
       {:error, reason} ->
-        Selecto.Error.raise_stream_failure!(Adapter, reason)
+        case DecimalRead.error(reason) do
+          {:error, %Selecto.Error{}} = refusal -> raise_refusal(refusal)
+          {:error, reason} -> Selecto.Error.raise_stream_failure!(Adapter, reason)
+        end
     end
   end
 

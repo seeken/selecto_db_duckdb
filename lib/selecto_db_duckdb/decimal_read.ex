@@ -9,8 +9,8 @@ defmodule SelectoDBDuckDB.DecimalRead do
   #
   # 1. `DESCRIBE <query>` binds the query, with its parameters, without
   #    running it, and reports each result column's name and type.
-  # 2. When no column type holds a DECIMAL of width 10 to 18, the query runs
-  #    unchanged.
+  # 2. When no column type holds a DECIMAL of width 10 to 18, a date or a
+  #    timestamp, the query runs unchanged.
   # 3. Otherwise it runs inside a projection that casts each such column to
   #    the same type with those DECIMALs widened to width 38 (inside LIST,
   #    ARRAY, STRUCT, MAP and UNION types too) and keeps the column's name:
@@ -20,9 +20,13 @@ defmodule SelectoDBDuckDB.DecimalRead do
   #
   #    The cast is exact; DuckDB keeps the inner query's row order.
   #
-  # Every DECIMAL value is then returned as a Decimal with the type's scale, and
-  # every date and time as its Elixir value (SelectoDBDuckDB.TimeValue), decided
-  # by the column's type, never by a value's shape. Statements other
+  # The same projection fails the query for an infinite date or time, which the
+  # driver cannot return (TypeText.infinity_error/0).
+  #
+  # Every DECIMAL value is then returned as a Decimal with the type's scale,
+  # every 128-bit integer as an integer and every date and time as its Elixir
+  # value (SelectoDBDuckDB.TimeValue), decided by the column's type, never by a
+  # value's shape. Statements other
   # than queries (DDL, DML with or without RETURNING, PRAGMA, ...) run
   # unchanged; DESCRIBE refusing a WITH statement's text marks it as one.
 
@@ -79,7 +83,7 @@ defmodule SelectoDBDuckDB.DecimalRead do
         decoders = Enum.map(columns, & &1.decoder)
         decode? = Enum.any?(decoders)
 
-        if Enum.any?(columns, & &1.widened) do
+        if Enum.any?(columns, &(&1.widened || &1.infinite)) do
           {:ok,
            %__MODULE__{
              kind: :read,
@@ -103,13 +107,13 @@ defmodule SelectoDBDuckDB.DecimalRead do
   end
 
   # Each column: its name, the type it is read as (`widened`, nil when the
-  # described type is read as it is) and the tree that decodes its values
-  # (nil when it holds no DECIMAL, date or time).
+  # described type is read as it is), the tree that decodes its values (nil
+  # when the driver's are right) and how to test for an infinite date or time.
   defp classify_columns(described) do
     Enum.reduce_while(described, {:ok, []}, fn {name, text}, {:ok, acc} ->
       case classify(text) do
-        {:ok, widened, decoder} ->
-          {:cont, {:ok, [%{name: name, widened: widened, decoder: decoder} | acc]}}
+        {:ok, column} ->
+          {:cont, {:ok, [Map.put(column, :name, name) | acc]}}
 
         {:error, _reason} = error ->
           {:halt, error}
@@ -134,14 +138,28 @@ defmodule SelectoDBDuckDB.DecimalRead do
             refusal(:unparsed_type)
 
           true ->
-            {:ok, rendered,
-             if(TypeText.decimal?(widened) or TypeText.time?(widened), do: widened)}
+            decode? =
+              TypeText.decimal?(widened) or TypeText.time?(widened) or TypeText.huge?(widened)
+
+            {:ok,
+             %{
+               widened: rendered,
+               decoder: if(decode?, do: widened),
+               infinite: if(TypeText.time?(type), do: &TypeText.infinite(type, &1))
+             }}
         end
 
       :error ->
-        if TypeText.mentions_narrow?(text), do: refusal(:unparsed_type), else: {:ok, nil, nil}
+        if TypeText.mentions_narrow?(text) do
+          refusal(:unparsed_type)
+        else
+          infinite = if text =~ ~r/DATE|TIMESTAMP/, do: &unparsed_infinite/1
+          {:ok, %{widened: nil, decoder: nil, infinite: infinite}}
+        end
     end
   end
+
+  defp unparsed_infinite(value), do: TypeText.infinite_text("typeof(#{value})", value)
 
   defp wrapped(body, columns) do
     positions = Enum.map(1..length(columns), &quote_name(Integer.to_string(&1)))
@@ -149,12 +167,17 @@ defmodule SelectoDBDuckDB.DecimalRead do
     projection =
       columns
       |> Enum.zip(positions)
-      |> Enum.map_join(", ", fn
-        {%{name: name, widened: nil}, position} ->
-          position <> " AS " <> quote_name(name)
+      |> Enum.map_join(", ", fn {column, position} ->
+        value =
+          if column.widened, do: "CAST(#{position} AS #{column.widened})", else: position
 
-        {%{name: name, widened: type}, position} ->
-          "CAST(" <> position <> " AS " <> type <> ") AS " <> quote_name(name)
+        value =
+          case column.infinite && column.infinite.(position) do
+            nil -> value
+            test -> "CASE WHEN #{test} THEN #{TypeText.infinity_error()} ELSE #{value} END"
+          end
+
+        value <> " AS " <> quote_name(column.name)
       end)
 
     # Newlines keep a trailing line comment in the query from swallowing
@@ -192,6 +215,11 @@ defmodule SelectoDBDuckDB.DecimalRead do
 
   def finish(result, %__MODULE__{kind: :statement}), do: {:ok, result}
 
+  @doc "DuckDB's error of a planned statement, or the refusal that the plan put into it."
+  def error(reason) do
+    if TypeText.infinity_error?(reason), do: refusal(:infinite_time), else: {:error, reason}
+  end
+
   @doc "Decodes a chunk of rows of a `:read` plan."
   def decode_rows(rows, %__MODULE__{decode?: false}), do: {:ok, rows}
 
@@ -224,7 +252,17 @@ defmodule SelectoDBDuckDB.DecimalRead do
 
   @doc false
   def decode(nil, _type), do: {:ok, nil}
+
+  # A returned value that DecimalReturning rebuilt.
+  def decode(%Decimal{} = value, {:decimal, _width, _scale}), do: {:ok, value}
   def decode(value, {:decimal, width, scale}), do: decimal(value, width, scale)
+
+  # Unlike a DECIMAL's, the upper half of a HUGEINT comes first.
+  def decode({upper, lower}, {:other, text})
+      when text in ["HUGEINT", "UHUGEINT"] and is_integer(upper) and is_integer(lower),
+      do: {:ok, upper * @two_64 + lower}
+
+  def decode(_value, {:other, text}) when text in ["HUGEINT", "UHUGEINT"], do: :error
 
   def decode(value, {:other, text}),
     do: if(TimeValue.time_type?(text), do: TimeValue.decode(value, text), else: {:ok, value})
@@ -328,6 +366,16 @@ defmodule SelectoDBDuckDB.DecimalRead do
        nil,
        [],
        %{adapter: :duckdb, reason: :unreadable_driver_value, detail: :value_mismatch}
+     )}
+  end
+
+  def refusal(:infinite_time) do
+    {:error,
+     Selecto.Error.query_error(
+       "DuckDB has an infinite date or time in this result, which Elixir has no value for",
+       nil,
+       [],
+       %{adapter: :duckdb, reason: :unreadable_driver_value, detail: :infinite_time}
      )}
   end
 

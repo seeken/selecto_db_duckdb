@@ -4,6 +4,18 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Fixed: a result with an infinite TIMESTAMP ended the whole Erlang VM inside the
+  driver, and an infinite DATE or TIMESTAMP_NS came back as a finite one. Reads and
+  streams now fail with `reason: :unreadable_driver_value`, `detail: :infinite_time`,
+  and a portable write that would return such a value is refused with
+  `:unsupported_returning` and undone. A statement written by hand, such as
+  `INSERT ... RETURNING` through `execute/4`, is not checked.
+- Breaking: a 128-bit integer (HUGEINT, UHUGEINT), such as the `sum` of an integer
+  column, is an integer. Before, it was the driver's `{upper, lower}`: `{0, 3}` for 3.
+- Breaking: the rows that a portable write returns hold a DECIMAL as a `Decimal`, as
+  reads do. Before: `{250, 9, 2}`. After: `Decimal.new("2.50")`. A graph child takes
+  a returned DECIMAL of any width in a field without a declared type; widths 19 to
+  38 failed before.
 - Added: `string_agg`, with a delimiter, an order and `distinct`. Before, the adapter
   refused it with "Adapter does not support the requested SQL fragment".
 - Breaking: dates and times come back as Elixir values, as from the other adapters,

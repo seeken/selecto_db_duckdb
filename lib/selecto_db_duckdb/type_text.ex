@@ -50,18 +50,75 @@ defmodule SelectoDBDuckDB.TypeText do
   def time?({:other, name}), do: TimeValue.time_type?(name)
   def time?(type), do: Enum.any?(children(type), &time?/1)
 
-  @doc "The tree with each DECIMAL as a type whose values are left as they are."
-  def without_decimals({:decimal, _width, _scale}), do: {:other, "DECIMAL"}
-  def without_decimals({:list, type}), do: {:list, without_decimals(type)}
-  def without_decimals({:array, type, size}), do: {:array, without_decimals(type), size}
+  @doc "Whether the tree holds a 128-bit integer, which the driver returns as a tuple."
+  def huge?({:decimal, _width, _scale}), do: false
+  def huge?({:other, name}), do: name in ["HUGEINT", "UHUGEINT"]
+  def huge?(type), do: Enum.any?(children(type), &huge?/1)
 
-  def without_decimals({kind, fields}) when kind in [:struct, :union],
-    do: {kind, Enum.map(fields, fn {name, type} -> {name, without_decimals(type)} end)}
+  @doc """
+  SQL that is true when `value`, of this type, holds an infinite date or time;
+  nil for a type that has none.
+  """
+  def infinite(type, value, depth \\ 0)
 
-  def without_decimals({:map, key, value}),
-    do: {:map, without_decimals(key), without_decimals(value)}
+  def infinite({:other, name}, value, _depth),
+    do: if(name != "TIME" and TimeValue.time_type?(name), do: "NOT isfinite(" <> value <> ")")
 
-  def without_decimals({:other, _text} = type), do: type
+  def infinite({:decimal, _width, _scale}, _value, _depth), do: nil
+  def infinite({:list, type}, value, depth), do: infinite_item(type, value, depth)
+  def infinite({:array, type, _size}, value, depth), do: infinite_item(type, value, depth)
+
+  def infinite({:map, key, item}, value, depth) do
+    any_infinite([
+      infinite_item(key, "map_keys(" <> value <> ")", depth),
+      infinite_item(item, "map_values(" <> value <> ")", depth)
+    ])
+  end
+
+  def infinite({kind, fields}, value, depth) when kind in [:struct, :union] do
+    fields
+    |> Enum.map(fn {name, type} ->
+      name = "'" <> String.replace(name, "'", "''") <> "'"
+      infinite(type, "#{kind}_extract(#{value}, #{name})", depth)
+    end)
+    |> any_infinite()
+  end
+
+  defp infinite_item(type, value, depth) do
+    item = "selecto_item_#{depth}"
+
+    if test = infinite(type, item, depth + 1),
+      do: "list_bool_or(list_transform(#{value}, lambda #{item}: #{test}))"
+  end
+
+  # A NULL part decides nothing.
+  defp any_infinite(tests) do
+    case Enum.reject(tests, &is_nil/1) do
+      [] -> nil
+      tests -> "(" <> Enum.map_join(tests, " OR ", &"coalesce(#{&1}, false)") <> ")"
+    end
+  end
+
+  @infinity_error "selecto: an infinite date or time"
+
+  @doc """
+  `infinite/3` for a type that is known only as `type`, SQL of its text. It is
+  also true for a type that holds both a time and text with the word "infinity".
+  """
+  def infinite_text(type, value) do
+    "((#{type} LIKE '%DATE%' OR #{type} LIKE '%TIMESTAMP%') AND " <>
+      "CAST(#{value} AS VARCHAR) LIKE '%infinity%')"
+  end
+
+  @doc """
+  SQL that fails the statement. The driver ends the whole VM for an infinite
+  TIMESTAMP and gives a finite value for an infinite DATE or TIMESTAMP_NS, so
+  such a value must not reach it.
+  """
+  def infinity_error, do: "error('" <> @infinity_error <> "')"
+
+  @doc "Whether DuckDB's error is that of `infinity_error/0`."
+  def infinity_error?(reason), do: is_binary(reason) and String.contains?(reason, @infinity_error)
 
   defp children({:list, type}), do: [type]
   defp children({:array, type, _size}), do: [type]

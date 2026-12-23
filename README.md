@@ -115,22 +115,27 @@ to 38. This covers every read through `execute/4`, `execute_raw/3`,
 subqueries, set operations, `PIVOT`, and DECIMALs inside LIST, ARRAY,
 STRUCT, MAP and UNION values. Before a query runs, the adapter binds it with
 `DESCRIBE`, which does not execute it, to learn each result column's type.
-A query with no DECIMAL of width 10 to 18 then runs unchanged. Otherwise it
-runs inside a projection that casts each such column to the same type with
-those DECIMALs widened to width 38. The cast is exact, and the projection
+A query with no DECIMAL of width 10 to 18, date or timestamp then runs unchanged.
+Otherwise it runs inside a projection that casts each such DECIMAL column to the
+same type with those DECIMALs widened to width 38 and fails the query for an
+infinite date or timestamp. The cast is exact, and the projection
 keeps the query's column names and row order. Values are decoded by their
 column's type, never by their shape. Dates and times are decoded in the same way:
 a DATE is a `Date`, a TIME a `Time`, a TIMESTAMP (also `_S`, `_MS` and `_NS`) a
 `NaiveDateTime` and a TIMESTAMPTZ a `DateTime` in UTC, all with microseconds. The
 digits of a TIMESTAMP_NS beyond that are dropped, as in DuckDB's own cast to
-TIMESTAMP. `TIME '24:00:00'`, which Elixir has no value for, fails the read. INTERVAL
+TIMESTAMP. `TIME '24:00:00'`, which Elixir has no value for, fails the read. So does
+an infinite date or timestamp (`detail: :infinite_time`): the driver ends the whole
+Erlang VM for an infinite TIMESTAMP. HUGEINT and UHUGEINT values, such as the `sum`
+of an integer column, are integers. INTERVAL
 and TIMETZ values keep the driver's form. `avg` of a DECIMAL is a DOUBLE in
 DuckDB and stays one.
 
 Statements that are not queries run unchanged and keep the driver's values.
 A hand-written `INSERT/UPDATE/DELETE ... RETURNING` passed to `execute/4` is
 such a statement; write through `execute_write/3` to get exact RETURNING
-values (below). A query DuckDB cannot `DESCRIBE` but can still run is refused
+values (below), and because an infinite TIMESTAMP that such a statement returns
+still ends the VM. A query DuckDB cannot `DESCRIBE` but can still run is refused
 with a `Selecto.Error` (`reason: :inexact_driver_decimal`) when its result
 holds a value shaped like a DECIMAL of width 10 to 18. So is a column whose
 type text the adapter cannot parse when it mentions such a DECIMAL.
@@ -147,19 +152,17 @@ A returned STRUCT, MAP or UNION column whose type holds a DECIMAL of width 10
 to 18 is walked by that type. If it holds a non-NULL such DECIMAL (of any
 size), the write is refused with `:unsupported_returning` and rolled back;
 leave the column out of `RETURNING` or widen the DECIMAL. NULL DECIMALs and
-everything else in it are returned: dates and times as a read returns them, any
-other value as the driver gives it. If the adapter cannot parse the column's type text, it
+everything else in it are returned as a read returns them. If the adapter cannot parse the column's type text, it
 refuses any value holding a 3-tuple of DECIMAL shape, which also refuses a
 DATE in October to December or an INTERVAL of 10 to 18 days.
 
-Returned dates and times have the Elixir values of a read. A returned DECIMAL keeps
-the driver's `{unscaled, width, scale}`.
+Returned values are those of a read. A write that would return an infinite date or
+timestamp is refused with `:unsupported_returning` and undone; so is one that would
+return a STRUCT, MAP or UNION that holds both a time and a text with the word
+`infinity`. Leave the column out of `RETURNING`.
 
 A guarded write re-reads the written rows by their exact key. A graph child
-binds its parent's exact returned key: values of columns whose type is a
-DECIMAL of width 10 to 18 are bound as `Decimal`, dates and times as the values
-that the write returned, and no other value is converted. A returned DECIMAL of width 19 to 38 bound into a child field with
-no declared type fails with `:execution_failed`; declare the field decimal. A
+binds its parent's returned key as the write returned it. A
 driver tuple of width 10 to 18 passed as the value of a field declared decimal
 is still refused with `:invalid_value`, since the adapter cannot tell whether
 it was truncated.

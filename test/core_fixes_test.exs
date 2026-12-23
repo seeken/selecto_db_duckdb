@@ -144,6 +144,10 @@ defmodule SelectoDBDuckDB.CoreFixesTest do
       |> Selecto.select(["id", "age"])
       |> Selecto.order_by(["id"])
 
-    assert rows(q) == [[1, 1], [2, -1]]
+    # The days are those of the session's zone, else that of the host.
+    for {zone, ages} <- [{"UTC", [[1, 1], [2, -1]]}, {"America/Phoenix", [[1, 2], [2, 0]]}] do
+      assert {:ok, _} = Adapter.execute(conn, "SET TimeZone = '#{zone}'", [], [])
+      assert {zone, rows(q)} == {zone, ages}
+    end
   end
 end

@@ -75,8 +75,14 @@ defmodule SelectoDBDuckDB.CollatedQueryWriteTest do
       same_unequal: Selecto.Tenant.host_filter(engine, {"site", {:!=, "acme"}}),
       required_unequal: Selecto.Tenant.require_tenant_filter(engine, {"site", {:!=, "acme"}}),
       same_not: Selecto.Tenant.host_filter(engine, {:not, {"site", "acme"}}),
-      domain: Selecto.configure!(Map.put(domain(), :required_filters, [{"site", {:!=, "beta"}}]), db, adapter: Adapter),
-      tenant: declared |> Selecto.configure!(db, adapter: Adapter) |> Selecto.with_tenant(%{tenant_id: "acme", tenant_field: "site"})
+      domain:
+        Selecto.configure!(Map.put(domain(), :required_filters, [{"site", {:!=, "beta"}}]), db,
+          adapter: Adapter
+        ),
+      tenant:
+        declared
+        |> Selecto.configure!(db, adapter: Adapter)
+        |> Selecto.with_tenant(%{tenant_id: "acme", tenant_field: "site"})
     ]
   end
 
@@ -97,7 +103,10 @@ defmodule SelectoDBDuckDB.CollatedQueryWriteTest do
         do: SelectoUpdato.update(write, %{"touched" => 1}),
         else: SelectoUpdato.delete(write)
 
-    write |> limit.() |> SelectoUpdato.expected_cardinality(:many) |> SelectoUpdato.execute(engine)
+    write
+    |> limit.()
+    |> SelectoUpdato.expected_cardinality(:many)
+    |> SelectoUpdato.execute(engine)
 
     left = db |> sql("SELECT id FROM collated_sites WHERE touched = 0") |> List.flatten()
     for {id, _site} <- @rows, id not in left, do: id

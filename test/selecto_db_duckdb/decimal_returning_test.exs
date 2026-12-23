@@ -95,7 +95,7 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
 
     assert row == %{
              "id" => 7,
-             "a" => {99_999_999_999, 12, 2},
+             "a" => Decimal.new("999999999.99"),
              "b" => nil,
              "c" => nil,
              "d" => nil,
@@ -115,11 +115,11 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
              )
 
     assert row == %{
-             "a" => {2_147_483_648, 12, 2},
-             "b" => {123_456_789_012_345_678, 18, 4},
-             "c" => {150, 9, 2},
-             "d" => {{2_147_483_648, 0}, 20, 2},
-             "l" => [{2_147_483_648, 12, 2}, nil],
+             "a" => Decimal.new("21474836.48"),
+             "b" => Decimal.new("12345678901234.5678"),
+             "c" => Decimal.new("1.50"),
+             "d" => Decimal.new("21474836.48"),
+             "l" => [Decimal.new("21474836.48"), nil],
              "day" => ~D[2026-12-07]
            }
 
@@ -134,7 +134,7 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
                })
              )
 
-    assert row == %{"b" => {-123_456_789_012_345_678, 18, 4}}
+    assert row == %{"b" => Decimal.new("-12345678901234.5678")}
 
     assert {:ok, %{rows: [row], affected_rows: 1}} =
              write(
@@ -146,7 +146,7 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
                })
              )
 
-    assert row == %{"a" => {-999_999_999_999, 12, 2}}
+    assert row == %{"a" => Decimal.new("-9999999999.99")}
   end
 
   test "a batch returns each command's values exactly", %{connection: c} do
@@ -166,11 +166,12 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
       ])
 
     assert {:ok, [first, second]} = write(c, batch)
-    assert first.rows == [%{"a" => {999_999_999_999, 12, 2}}]
-    assert [%{"a" => {-999_999_999_999, 12, 2}, "id" => 20}] = second.rows
+    assert first.rows == [%{"a" => Decimal.new("9999999999.99")}]
+    exact = Decimal.new("-9999999999.99")
+    assert [%{"a" => ^exact, "id" => 20}] = second.rows
   end
 
-  test "writes with nothing to repair return what the driver returns", %{connection: c} do
+  test "writes with nothing to repair return the values of a read", %{connection: c} do
     assert {:ok, %{rows: [row]}} =
              write(
                c,
@@ -184,9 +185,9 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
 
     assert row == %{
              "id" => 3,
-             "b" => {52_500, 18, 4},
-             "c" => {250, 9, 2},
-             "d" => {{525, 0}, 20, 2},
+             "b" => Decimal.new("5.2500"),
+             "c" => Decimal.new("2.50"),
+             "d" => Decimal.new("5.25"),
              "day" => nil,
              "l" => []
            }
@@ -230,7 +231,9 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
 
     assert rows(c, "SELECT site FROM gk ORDER BY v") == [["S1"], ["S1"]]
 
-    assert {:ok, %{affected_rows: 1, rows: [%{"k" => {2_147_483_648, 12, 2}}]}} =
+    exact = Decimal.new("21474836.48")
+
+    assert {:ok, %{affected_rows: 1, rows: [%{"k" => ^exact}]}} =
              write(c, update.("S1", [:k]))
 
     # With no row at the truncated key, an in-scope write is accepted.
@@ -297,7 +300,9 @@ defmodule SelectoDBDuckDB.DecimalReturningTest do
       )
 
     # 21474836.48 is unscaled 2^31, which the driver reads as -21474836.48.
-    assert {:ok, %{affected_rows: 3, rows: [%{"k" => {2_147_483_648, 12, 2}}]}} =
+    exact = Decimal.new("21474836.48")
+
+    assert {:ok, %{affected_rows: 3, rows: [%{"k" => ^exact}]}} =
              write(c, graph)
 
     assert rows(c, "SELECT id, CAST(par_k AS VARCHAR) FROM chi ORDER BY id") ==

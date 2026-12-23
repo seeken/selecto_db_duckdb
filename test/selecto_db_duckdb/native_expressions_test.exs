@@ -58,7 +58,7 @@ defmodule SelectoDBDuckDB.NativeExpressionsTest do
       |> Selecto.group_by([quarter])
       |> Selecto.order_by([Expr.desc(quarter)])
 
-    assert rows(query) == [[{0, 40}], [{0, 25}]]
+    assert rows(query) == [[40], [25]]
 
     instants =
       domain()
