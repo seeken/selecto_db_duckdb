@@ -446,6 +446,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
                Enum.find(assignments, &(to_string(&1.field) == to_string(field))),
              true <- valid_ref?(relation) and valid_ref?(target_field),
              {:ok, tenant} <- foreign_key_guard_tenant(guard),
+             {:ok, presence} <- guard_presence(guard, tenant),
              {:ok, parameter} <- parameter(value, offset),
              {:ok, exact_double?} <- validate_guarded_decimal(value, field, metadata) do
           # A Decimal guard must compare the original exact value, never the
@@ -466,7 +467,15 @@ defmodule SelectoDBDuckDB.WriteCompiler do
               &"#{&1} = #{guard_value}"
             end
 
-          case foreign_key_guard_text(relation, target_field, comparison, value, tenant, offset) do
+          case foreign_key_guard_text(
+                 presence,
+                 relation,
+                 target_field,
+                 comparison,
+                 value,
+                 tenant,
+                 offset
+               ) do
             {:ok, text, guard_params} ->
               {:cont,
                {:ok, [text | texts], params ++ guard_params, offset + length(guard_params)}}
@@ -622,13 +631,14 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
-  defp foreign_key_guard_text(relation, target_field, comparison, value, nil, _offset) do
+  defp foreign_key_guard_text(:required, relation, target_field, comparison, value, nil, _offset) do
     {:ok,
      "EXISTS (SELECT 1 FROM #{quote_relation(relation)} WHERE " <>
        "#{comparison.(quote_identifier(target_field))})", [value]}
   end
 
   defp foreign_key_guard_text(
+         presence,
          relation,
          target_field,
          comparison,
@@ -642,13 +652,29 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
     with {:ok, scope} <- tenant_equalities(tenant_column, tenants, offset + 1) do
       {:ok,
-       IO.iodata_to_binary([
-         "EXISTS (SELECT 1 FROM #{quote_relation(relation)} AS #{alias_name} ",
-         "WHERE #{comparison.("#{alias_name}.#{quote_identifier(target_field)}")} ",
-         "AND #{scope})"
-       ]), [value | tenants]}
+       guard_exists(
+         presence,
+         "SELECT 1 FROM #{quote_relation(relation)} AS #{alias_name}",
+         comparison.("#{alias_name}.#{quote_identifier(target_field)}"),
+         scope
+       ), [value | tenants]}
     end
   end
+
+  defp guard_presence(guard, tenant) do
+    case Map.get(guard, :presence, :required) do
+      :required -> {:ok, :required}
+      :optional when not is_nil(tenant) -> {:ok, :optional}
+      _invalid -> :error
+    end
+  end
+
+  # A guard with `presence: :optional` takes a missing row, but none of the key
+  # that is not the tenant's.
+  defp guard_exists(:required, from, key, scope), do: "EXISTS (#{from} WHERE #{key} AND #{scope})"
+
+  defp guard_exists(:optional, from, key, scope),
+    do: "NOT EXISTS (#{from} WHERE #{key} AND NOT COALESCE(#{scope}, FALSE))"
 
   defp tenant_equalities(column, tenants, offset) do
     tenants

@@ -4,6 +4,9 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Security: a foreign key guard with `presence: :optional` refuses a key that names
+  another tenant's row and takes one that names none, for rows that share the key of
+  the row they refer to. Before, such a guard was unknown.
 - Breaking: a time assigned to a column declared `storage: :naive_utc` is stored in
   UTC. Before, a session outside UTC stored its local time, whatever form the
   value had. Rows that such a session wrote are still wrong: find them by writer
