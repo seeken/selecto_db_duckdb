@@ -1,7 +1,7 @@
 defmodule SelectoDBDuckDB.MixProject do
   use Mix.Project
 
-  @selecto_ref "bbec6e153affdaeab5ac4558ceacac632de17587"
+  @selecto_ref "5903c9c97c73056336f85ccc50a35c03cf2a65c1"
   @version "0.5.0"
   @source_url "https://github.com/seeken/selecto_db_duckdb"
 
@@ -29,6 +29,7 @@ defmodule SelectoDBDuckDB.MixProject do
     [
       selecto_dep(),
       {:duckdbex, "~> 0.3.21"},
+      {:jason, "~> 1.4"},
       {:ex_doc, "~> 0.29", only: :dev, runtime: false}
     ]
   end

@@ -2,7 +2,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   @moduledoc false
 
   alias Selecto.SQL.TypedParam
-  alias Selecto.Write.{Batch, Command, Error, Preview}
+  alias Selecto.Write.{Batch, Command, Error, Preview, ReferenceGuards}
+  alias SelectoDBDuckDB.WriteValue
 
   @spec preview(Command.t() | Batch.t(), keyword()) ::
           {:ok, Preview.t()} | {:error, Error.t()}
@@ -24,6 +25,21 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   def compile(%Command{operation: :upsert} = command, opts), do: compile_upsert(command, opts)
   def compile(%Command{operation: :update} = command, opts), do: compile_update(command, opts)
   def compile(%Command{operation: :delete} = command, opts), do: compile_delete(command, opts)
+
+  @doc false
+  # The statement that holds a generated key to its guards (ReferenceGuards.for_key/3).
+  def compile_key_check(%Command{} = command, opts) do
+    opts = with_field_types(opts, command.metadata)
+
+    with {:ok, assignments} <- compile_assignments(command.assignments, opts),
+         {:ok, guards} <- compile_foreign_key_guards(command.metadata, assignments, 0) do
+      {:ok,
+       %{
+         text: "SELECT CASE WHEN #{guards.text} THEN 1 ELSE 0 END",
+         params: guards.params
+       }}
+    end
+  end
 
   defp compile_insert(command, opts) do
     opts = with_field_types(opts, command.metadata)
@@ -282,8 +298,12 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   # Normalize once, before binding. Guards reuse these exact parameters instead
   # of asking DuckDB to compare VARCHAR/DOUBLE against the parent's scale.
   defp compile_assignment_value(value, field, opts, offset) do
-    with {:ok, compiled} <- compile_value(value, opts, offset) do
-      if declared_type(field, opts) == :decimal do
+    type = opts |> Keyword.get(:field_types, %{}) |> fetch_field_type(field)
+
+    with {:ok, value} <- context_value(value, opts),
+         {:ok, value} <- check_value(value, field, type, opts),
+         {:ok, compiled} <- compile_value(value, opts, offset) do
+      if duckdb_type(type) == :decimal do
         case compiled.params do
           [value] -> decimal_parameter(value, offset)
           [] -> {:ok, compiled}
@@ -293,6 +313,26 @@ defmodule SelectoDBDuckDB.WriteCompiler do
       end
     end
   end
+
+  # A Decimal in a guarded field is refused by its guard, which compares it as it is.
+  defp check_value({:literal, %Decimal{}} = value, field, type, opts) do
+    if opts
+       |> Keyword.get(:guards, [])
+       |> Enum.any?(&(to_string(&1[:field]) == to_string(field))),
+       do: {:ok, value},
+       else: WriteValue.check(field, type, value)
+  end
+
+  defp check_value(value, field, type, _opts), do: WriteValue.check(field, type, value)
+
+  defp context_value({:context, key} = missing, opts) do
+    case fetch_context(Keyword.get(opts, :context, %{}), key) do
+      {:ok, value} -> {:ok, {:literal, value}}
+      :error -> {:ok, missing}
+    end
+  end
+
+  defp context_value(value, _opts), do: {:ok, value}
 
   defp decimal_parameter(nil, offset), do: parameter(nil, offset)
 
@@ -437,7 +477,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   # which would also rewrite placeholder-like text inside quoted names.
   defp compile_foreign_key_guards(metadata, assignments, offset \\ nil) do
     metadata
-    |> Map.get(:foreign_key_guards, [])
+    |> ReferenceGuards.before()
     |> Enum.reduce_while(
       {:ok, [], [], offset || assignment_parameter_count(assignments)},
       fn guard, {:ok, texts, params, offset} ->
@@ -803,6 +843,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     do:
       opts
       |> Keyword.put(:field_types, Map.get(metadata, :field_types, %{}))
+      |> Keyword.put(:guards, Map.get(metadata, :foreign_key_guards, []))
       |> Keyword.put(
         :infer_assignment_types?,
         Map.get(metadata, :foreign_key_guards, []) != []
@@ -859,6 +900,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp inferred_parameter_type([%DateTime{}]), do: "TIMESTAMPTZ"
   defp inferred_parameter_type([nil]), do: "VARCHAR"
   defp inferred_parameter_type(_params), do: nil
+
+  defp fetch_field_type(types, field) when is_map_key(types, field), do: Map.fetch!(types, field)
 
   defp fetch_field_type(types, field) when is_map(types) do
     Enum.find_value(types, fn {candidate, type} ->

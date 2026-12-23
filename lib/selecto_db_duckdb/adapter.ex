@@ -13,11 +13,13 @@ defmodule SelectoDBDuckDB.Adapter do
   @behaviour Selecto.DB.WriteAdapter
 
   alias Selecto.SQL.TypedParam
-  alias Selecto.Write.{Batch, Command, Error, Graph, Preview, Result}
+  alias Selecto.Write.{Batch, Command, Error, Graph, Preview, Result, ReferenceGuards}
   alias Selecto.Write.Graph.Materializer
   alias SelectoDBDuckDB.{DecimalRead, Driver, TypeText, WriteCompiler}
 
   @missing_dependency {:adapter_dependency_missing, :duckdbex}
+  # As the driver words what DuckDB refuses.
+  @invalid_text "Invalid Input Error: a text parameter is not valid UTF-8"
   @transaction_depth_key {__MODULE__, :transaction_depth}
 
   @impl true
@@ -122,6 +124,9 @@ defmodule SelectoDBDuckDB.Adapter do
       not is_reference(resolved_connection) ->
         {:error, {:invalid_connection, connection}}
 
+      not text?(params) ->
+        {:error, @invalid_text}
+
       true ->
         execute_query(resolved_connection, normalize_query(query), normalize_params(params || []))
     end
@@ -151,6 +156,9 @@ defmodule SelectoDBDuckDB.Adapter do
 
       not is_reference(resolved_connection) ->
         {:error, {:invalid_connection, connection}}
+
+      not text?(params) ->
+        {:error, @invalid_text}
 
       true ->
         SelectoDBDuckDB.RowStream.open(
@@ -204,7 +212,11 @@ defmodule SelectoDBDuckDB.Adapter do
   def parameter_placeholder(index, %TypedParam{value: %NaiveDateTime{}}),
     do: ["(SELECT CAST(", placeholder(index), " AS VARCHAR))"]
 
-  def parameter_placeholder(index, _value), do: placeholder(index)
+  def parameter_placeholder(index, value) do
+    if text?(value),
+      do: placeholder(index),
+      else: raise(ArgumentError, "DuckDB text parameter must be valid UTF-8")
+  end
 
   defp exact_decimal_shape(0, _exponent), do: {1, 0}
 
@@ -526,6 +538,34 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   defp execute_write_command(connection, command, opts) do
+    case ReferenceGuards.generated_key(command) do
+      nil -> execute_command(connection, command, opts)
+      key -> execute_keyed_command(connection, command, key, opts)
+    end
+  end
+
+  # A key that the database makes is held to its guards once the row is written.
+  defp execute_keyed_command(connection, command, key, opts) do
+    with {:ok, result} <-
+           execute_command(connection, ReferenceGuards.returning_key(command, key), opts),
+         :ok <-
+           ReferenceGuards.check_keys(command, key, result.rows, &check_key(connection, &1, opts)) do
+      {:ok, %{result | rows: ReferenceGuards.returned_rows(result.rows, command, key)}}
+    end
+  end
+
+  defp check_key(connection, command, opts) do
+    with {:ok, statement} <- WriteCompiler.compile_key_check(command, opts),
+         {:ok, %{rows: [[allowed]]}} <-
+           execute(connection, statement.text, statement.params, opts) do
+      {:ok, allowed == 1}
+    else
+      {:error, %Error{}} = error -> error
+      {:error, reason} -> {:error, write_error(:execution_failed, reason)}
+    end
+  end
+
+  defp execute_command(connection, command, opts) do
     with {:ok, statement} <- WriteCompiler.compile(command, opts),
          {:ok, query_result} <- execute_guarded_statement(connection, command, statement, opts),
          {:ok, affected_rows} <- enforce_cardinality(command, query_result) do
@@ -912,10 +952,20 @@ defmodule SelectoDBDuckDB.Adapter do
   defp normalize_query(query) when is_binary(query), do: query
   defp normalize_query(query), do: IO.iodata_to_binary(query)
 
+  # The driver ends the VM for text that is not valid UTF-8.
+  defp text?(value) when is_binary(value), do: String.valid?(value)
+  defp text?([value | rest]), do: text?(value) and text?(rest)
+
+  defp text?(value) when is_map(value) and not is_struct(value),
+    do: Enum.all?(value, fn {key, item} -> text?(key) and text?(item) end)
+
+  defp text?(_value), do: true
+
   defp normalize_params(params) when is_list(params), do: Enum.map(params, &normalize_param/1)
   defp normalize_params(params), do: params
 
   defp normalize_param(%Date{} = value), do: Date.to_iso8601(value)
+  defp normalize_param(%Time{} = value), do: Time.to_iso8601(value)
   defp normalize_param(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
   defp normalize_param(%DateTime{} = value), do: DateTime.to_iso8601(value)
 

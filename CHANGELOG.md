@@ -4,6 +4,17 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Breaking: a write whose value is not one of its field's type is refused with
+  `:invalid_value` and the field's name, before any statement. Before, `Decimal.new("1.5")`
+  was stored as `2` in an integer column, `Decimal.new("3")` as `true`, `1` as a UUID and
+  a `DateTime` as a date or time; any other such value failed with `:execution_failed`.
+- Results change: a map, list or other value of a JSON column is stored as JSON, and text
+  as a JSON string. Before, maps, lists and plain text failed, and text that reads as JSON
+  was stored as that JSON.
+- Fixed: a `Time` can be written and compared. Before, the driver refused it.
+- Fixed: text that is not valid UTF-8, in a parameter or in a list, ended the whole Erlang
+  VM inside the driver. It is refused now, a write with `:invalid_value`.
+- Security, breaking: a primary key that the database makes is checked, in the same transaction, against the tables that share it. Before, a new profile could get the `id` of another tenant's user. It is refused with `:cardinality_mismatch`. DuckDB takes no lock, so two concurrent transactions can still each write a row of one key.
 - Fixed: a result with an infinite TIMESTAMP ended the whole Erlang VM inside the
   driver, and an infinite DATE or TIMESTAMP_NS came back as a finite one. Reads and
   streams now fail with `reason: :unreadable_driver_value`, `detail: :infinite_time`,
