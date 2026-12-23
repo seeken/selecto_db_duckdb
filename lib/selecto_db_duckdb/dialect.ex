@@ -3,6 +3,7 @@ defmodule SelectoDBDuckDB.Dialect do
 
   @behaviour Selecto.DB.Dialect
 
+  alias Selecto.Dialect.Collection.Operation, as: CollectionOperation
   alias Selecto.Dialect.DateTime.Operation, as: DateTimeOperation
   alias Selecto.Dialect.Json.KeyExists
   alias Selecto.Dialect.Json.Operation, as: JsonOperation
@@ -39,6 +40,24 @@ defmodule SelectoDBDuckDB.Dialect do
 
   def render_datetime_operation(%DateTimeOperation{} = operation, _selecto),
     do: unsupported_datetime(operation)
+
+  # DuckDB wants a constant delimiter, not a parameter.
+  @impl true
+  def render_collection_operation(%CollectionOperation{operation: :string_agg} = fragment, _) do
+    delimiter = Map.get(fragment.options, :delimiter, ",")
+
+    if is_binary(delimiter) and String.valid?(delimiter) and not String.contains?(delimiter, "\0") do
+      distinct = if fragment.distinct, do: "DISTINCT ", else: ""
+      literal = ["'", String.replace(delimiter, "'", "''"), "'"]
+      ordering = aggregate_order(fragment.order_by)
+      {:ok, ["STRING_AGG(", distinct, fragment.column, ", ", literal, ordering, ")"]}
+    else
+      unsupported_collection(:string_agg_delimiter)
+    end
+  end
+
+  def render_collection_operation(%CollectionOperation{operation: operation}, _selecto),
+    do: unsupported_collection(operation)
 
   # Path existence is the only JSON operation here; a JSON Pointer names object
   # keys and array elements alike.
@@ -429,6 +448,27 @@ defmodule SelectoDBDuckDB.Dialect do
      Selecto.Error.validation_error("Invalid DuckDB computed-value fragment", %{
        operation: operation,
        unsupported_feature: :computed_value
+     })}
+  end
+
+  # NULL sorts as the largest value, as in PostgreSQL.
+  defp aggregate_order(terms) when terms in [nil, []], do: []
+
+  defp aggregate_order(terms) do
+    terms =
+      Enum.map(terms, fn
+        {column, :asc} -> [column, " ASC NULLS LAST"]
+        {column, :desc} -> [column, " DESC NULLS FIRST"]
+      end)
+
+    [" ORDER BY ", Enum.intersperse(terms, ", ")]
+  end
+
+  defp unsupported_collection(operation) do
+    {:error,
+     Selecto.Error.validation_error("DuckDB does not support this collection operation", %{
+       operation: operation,
+       unsupported_feature: :collection_operation
      })}
   end
 

@@ -4,6 +4,8 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Added: `string_agg`, with a delimiter, an order and `distinct`. Before, the adapter
+  refused it with "Adapter does not support the requested SQL fragment".
 - Breaking: dates and times come back as Elixir values, as from the other adapters,
   in reads, streams and the rows that a portable write returns, also inside lists,
   structs, maps and unions. Before: `{2026, 12, 7}` and
