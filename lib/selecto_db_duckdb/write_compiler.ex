@@ -41,6 +41,39 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end
   end
 
+  @doc false
+  # Whether an upsert finds a stored row by its conflict target. A field of it that the
+  # command does not assign leaves this open: it counts as found.
+  def compile_conflict_probe(%Command{metadata: metadata} = command, opts) do
+    opts = with_field_types(opts, metadata)
+    target = metadata |> Map.get(:conflict_target, []) |> Enum.map(&to_string/1)
+    assignments = Enum.filter(command.assignments, &(to_string(&1.field) in target))
+
+    with {:ok, assignments} <- compile_assignments(assignments, opts) do
+      if length(assignments) == length(target) do
+        {columns, values, params} = assignment_parts(assignments)
+        match = columns |> Enum.zip_with(values, &"#{&1} = #{&2}") |> Enum.join(" AND ")
+
+        {:ok,
+         %{
+           text:
+             "SELECT EXISTS (SELECT 1 FROM #{quote_relation(command.relation)} WHERE #{match})",
+           params: params
+         }}
+      else
+        {:ok, %{text: "SELECT true", params: []}}
+      end
+    end
+  end
+
+  @doc false
+  # The tenant column of a referenced row, held to the tenants of a guard.
+  def guard_tenant(%{tenant_value: tenant}, column, offset) do
+    tenants = List.wrap(tenant)
+    {:ok, text} = tenant_equalities(column, tenants, offset)
+    {text, tenants}
+  end
+
   defp compile_insert(command, opts) do
     opts = with_field_types(opts, command.metadata)
 
@@ -957,7 +990,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     end)
   end
 
-  defp quote_relation(relation),
+  @doc false
+  def quote_relation(relation),
     do: relation |> to_string() |> String.split(".") |> Enum.map_join(".", &quote_identifier/1)
 
   defp quote_identifier(identifier),

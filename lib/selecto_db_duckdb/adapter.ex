@@ -15,7 +15,7 @@ defmodule SelectoDBDuckDB.Adapter do
   alias Selecto.SQL.TypedParam
   alias Selecto.Write.{Batch, Command, Error, Graph, Preview, Result, ReferenceGuards}
   alias Selecto.Write.Graph.Materializer
-  alias SelectoDBDuckDB.{DecimalRead, Driver, TypeText, WriteCompiler}
+  alias SelectoDBDuckDB.{DecimalRead, Driver, ReferenceCheck, TypeText, WriteCompiler}
 
   @missing_dependency {:adapter_dependency_missing, :duckdbex}
   # As the driver words what DuckDB refuses.
@@ -343,6 +343,7 @@ defmodule SelectoDBDuckDB.Adapter do
       atomic_batch: true,
       write_graph: true,
       prepared_candidate_state: false,
+      reference_conditions: true,
       dialect: :duckdb,
       server_version: version,
       merge: false,
@@ -587,7 +588,7 @@ defmodule SelectoDBDuckDB.Adapter do
   defp execute_guarded_statement(connection, command, statement, opts) do
     case SelectoDBDuckDB.PostImage.prepare(command) do
       {:plain, _command} ->
-        execute_returning(connection, command.returning, statement, opts)
+        execute_checked(connection, command, command.returning, statement, opts)
 
       {:post_image, command} ->
         statement = %{
@@ -598,7 +599,7 @@ defmodule SelectoDBDuckDB.Adapter do
         returned = SelectoDBDuckDB.PostImage.returned_columns(command)
 
         with {:ok, query_result} <-
-               execute_returning(connection, returned, statement, opts),
+               execute_checked(connection, command, returned, statement, opts),
              {query_result, keys} = SelectoDBDuckDB.PostImage.split_result(query_result, command),
              :ok <-
                SelectoDBDuckDB.PostImage.verify(
@@ -612,15 +613,30 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
+  # A written row must meet the conditions of its reference (SelectoDBDuckDB.ReferenceCheck).
+  defp execute_checked(connection, command, returned, statement, opts) do
+    execute = &execute(connection, &1, &2, opts)
+
+    with {:ok, check} <- ReferenceCheck.prepare(command, execute, opts),
+         {:ok, result, written} <- execute_returning(connection, returned, statement, check, opts),
+         :ok <- ReferenceCheck.verify(check, command, written, execute),
+         do: {:ok, result}
+  end
+
   # Duckdbex truncates DECIMAL widths 10 to 18; a portable write's RETURNING
   # values are rebuilt from text returned beside them
   # (SelectoDBDuckDB.DecimalReturning).
-  defp execute_returning(connection, returned, statement, opts) do
+  defp execute_returning(connection, returned, statement, check, opts) do
     {text, plan} = SelectoDBDuckDB.DecimalReturning.returning(statement.text, returned)
+    text = ReferenceCheck.returning(text, returned != :none, check)
 
     case execute(connection, text, statement.params, opts) do
       {:ok, result} ->
-        SelectoDBDuckDB.DecimalReturning.finish_returning(result, plan)
+        {result, written} = ReferenceCheck.split(result, check)
+
+        with {:ok, result} <-
+               SelectoDBDuckDB.DecimalReturning.finish_returning(result, plan),
+             do: {:ok, result, written}
 
       {:error, reason} = error ->
         if TypeText.infinity_error?(reason),
