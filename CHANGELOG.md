@@ -4,6 +4,10 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Breaking: a write or transaction that a fatal, internal or I/O error of DuckDB stops at
+  `COMMIT` fails with `:transaction_outcome_unknown`, since it may have reached the log.
+  Before, it was `:transaction_failed`. A conflict or a constraint at `COMMIT` is a refusal
+  as before.
 - Security, breaking: a child written through its parent has to meet the `where` and the `conditions` of that association, as it is stored and as the write leaves it. Otherwise the write is refused with `:cardinality_mismatch`. Before, a closed line could be stored, changed or deleted through an association of the open ones, and an owned set deleted the closed lines that it did not list. Needs the matching `selecto`. A new or changed row is read again in the same transaction. DuckDB takes no lock, so another transaction can still change the parent at the same time.
 - Security, breaking: a write is refused with `:cardinality_mismatch` when the row that it leaves meets the conditions of none of the associations that take its key to different tables, such as a note of type `"vendor"` below a customer. Before, it was stored. The rows are read again in the same transaction. DuckDB takes no lock, so another transaction can still delete the customer or vendor at the same time. Needs the matching `selecto`.
 - Breaking: a write whose value is not one of its field's type is refused with

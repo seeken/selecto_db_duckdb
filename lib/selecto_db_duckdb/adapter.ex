@@ -684,9 +684,12 @@ defmodule SelectoDBDuckDB.Adapter do
     case transaction(connection, run, opts) do
       {:ok, result} -> {:ok, result}
       {:error, %Error{} = error} -> {:error, error}
+      {:error, %Selecto.Error{type: :transaction_outcome_unknown}} -> unknown_outcome()
       {:error, reason} -> {:error, write_error(:transaction_failed, reason)}
     end
   end
+
+  defp unknown_outcome, do: {:error, Error.transaction_outcome_unknown()}
 
   # The compiler asks only for a filter whose reading has no zone. A preview may
   # have no connection; its statement then casts in the session that runs it.
@@ -825,14 +828,14 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   @impl true
-  def transaction(connection, fun, _opts \\ []) when is_function(fun, 1) do
+  def transaction(connection, fun, opts \\ []) when is_function(fun, 1) do
     resolved_connection = resolve_connection(connection)
     depth = transaction_depth_for(resolved_connection)
 
     with :ok <- validate_connection(resolved_connection),
          :ok <- begin_transaction(resolved_connection, depth) do
       put_transaction_depth(resolved_connection, depth + 1)
-      execute_transaction_fun(resolved_connection, fun, depth + 1)
+      execute_transaction_fun(resolved_connection, fun, depth + 1, opts)
     end
   end
 
@@ -850,19 +853,19 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
-  defp execute_transaction_fun(connection, fun, depth) do
+  defp execute_transaction_fun(connection, fun, depth, opts) do
     case fun.(connection) do
       {:error, reason} ->
         rollback(connection, depth, reason)
 
       {:ok, result} ->
-        case finalize_commit(connection, depth) do
+        case finalize_commit(connection, depth, opts) do
           :ok -> {:ok, result}
           {:error, reason} -> rollback(connection, depth, reason)
         end
 
       result ->
-        case finalize_commit(connection, depth) do
+        case finalize_commit(connection, depth, opts) do
           :ok -> {:ok, result}
           {:error, reason} -> rollback(connection, depth, reason)
         end
@@ -880,18 +883,33 @@ defmodule SelectoDBDuckDB.Adapter do
     put_transaction_depth(connection, max(depth - 1, 0))
   end
 
-  defp finalize_commit(connection, 1) do
+  defp finalize_commit(connection, 1, opts) do
     case Duckdbex.commit(connection) do
       :ok -> :ok
-      {:error, reason} -> {:error, reason}
+      {:error, reason} -> {:error, commit_error(reason, opts)}
     end
   end
 
-  defp finalize_commit(connection, depth) when depth > 1 do
+  defp finalize_commit(connection, depth, _opts) when depth > 1 do
     case execute(connection, "RELEASE SAVEPOINT #{savepoint_name(depth)}", [], []) do
       {:ok, _} -> :ok
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  # DuckDB refuses a COMMIT with an error of the transaction or a constraint, and rolls it
+  # back. Any other error, such as a failed disk write, may have come after the write
+  # reached the log. The transaction of a read (`selecto_read_transaction`) had nothing
+  # to save.
+  @doc false
+  def commit_error(reason, opts) do
+    refused? =
+      is_binary(reason) and
+        String.starts_with?(reason, ["TransactionContext Error", "Constraint Error"])
+
+    if refused? or opts[:selecto_read_transaction] == true,
+      do: reason,
+      else: Selecto.Error.transaction_outcome_unknown()
   end
 
   defp rollback(connection, 1, reason) do
