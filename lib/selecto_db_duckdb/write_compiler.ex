@@ -2,7 +2,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   @moduledoc false
 
   alias Selecto.SQL.TypedParam
-  alias Selecto.Write.{Batch, Command, Error, Preview, ReferenceGuards}
+  alias Selecto.Write.{AssociationRows, Batch, Command, Error, Preview, ReferenceGuards}
   alias SelectoDBDuckDB.WriteValue
 
   @spec preview(Command.t() | Batch.t(), keyword()) ::
@@ -233,6 +233,16 @@ defmodule SelectoDBDuckDB.WriteCompiler do
          params: compiled.params
        }}
     end
+  end
+
+  def compile_predicate({:associated, association}, opts, offset) do
+    AssociationRows.condition(
+      association,
+      SelectoDBDuckDB.Adapter,
+      opts[:predicate_relation_alias],
+      offset,
+      &compile_predicate(&1, opts, &2)
+    )
   end
 
   def compile_predicate({:is_null, {:field, field}}, opts, _offset),
