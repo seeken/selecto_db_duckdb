@@ -15,6 +15,22 @@ defmodule SelectoDBDuckDB.ReferenceCheck do
 
   @alias "selecto_reference_"
 
+  @kinds [
+    insert: :stored,
+    insert: :parent,
+    insert: :child,
+    update: :stored,
+    update: :parent,
+    update: :child,
+    upsert: :stored,
+    upsert: :parent,
+    upsert: :child,
+    upsert: :conflict
+  ]
+
+  @doc "The checks that this module makes. The core refuses a write that needs another one."
+  def kinds, do: @kinds
+
   @type t :: %{commands: [Command.t()], columns: [String.t()]} | nil
 
   @spec prepare(Command.t(), (String.t(), [term()] -> {:ok, map()} | {:error, term()}), keyword()) ::

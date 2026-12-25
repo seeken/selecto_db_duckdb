@@ -343,7 +343,7 @@ defmodule SelectoDBDuckDB.Adapter do
       atomic_batch: true,
       write_graph: true,
       prepared_candidate_state: false,
-      reference_conditions: true,
+      reference_conditions: SelectoDBDuckDB.ReferenceCheck.kinds(),
       dialect: :duckdb,
       server_version: version,
       merge: false,
@@ -555,11 +555,14 @@ defmodule SelectoDBDuckDB.Adapter do
     end
   end
 
-  defp check_key(connection, command, opts) do
-    with {:ok, statement} <- WriteCompiler.compile_key_check(command, opts),
-         {:ok, %{rows: [[allowed]]}} <-
+  defp check_key(connection, command, opts),
+    do: answer(connection, WriteCompiler.compile_key_check(command, opts), opts)
+
+  defp answer(connection, statement, opts) do
+    with {:ok, statement} <- statement,
+         {:ok, %{rows: [[answer]]}} <-
            execute(connection, statement.text, statement.params, opts) do
-      {:ok, allowed == 1}
+      {:ok, answer in [1, true]}
     else
       {:error, %Error{}} = error -> error
       {:error, reason} -> {:error, write_error(:execution_failed, reason)}
@@ -569,7 +572,11 @@ defmodule SelectoDBDuckDB.Adapter do
   defp execute_command(connection, command, opts) do
     with {:ok, statement} <- WriteCompiler.compile(command, opts),
          {:ok, query_result} <- execute_guarded_statement(connection, command, statement, opts),
-         {:ok, affected_rows} <- enforce_cardinality(command, query_result) do
+         {:ok, affected_rows} <- enforce_cardinality(command, query_result),
+         :ok <-
+           ReferenceGuards.written(command, affected_rows, fn ->
+             answer(connection, WriteCompiler.compile_match(command, opts), opts)
+           end) do
       {:ok,
        %Result{
          operation: command.operation,

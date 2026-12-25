@@ -4,6 +4,9 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Breaking: an update that only the guard of a reference keeps from its rows is a
+  `:cardinality_mismatch`, whatever count was expected. Before, it was a success with no rows
+  if none was expected. Needs the matching `selecto`.
 - Fixed: a call on a closed connection answers a `Selecto.Error` of the type
   `:connection_error`. Before, it raised the driver's `ArgumentError`.
 - Breaking: a write or transaction that a fatal, internal or I/O error of DuckDB stops at
