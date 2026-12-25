@@ -46,7 +46,7 @@ defmodule SelectoDBDuckDB.RowStream do
   end
 
   defp start(connection, plan, params) do
-    case Duckdbex.query(connection, plan.sql, params) do
+    case Driver.open(connection, plan.sql, params) do
       {:ok, result} ->
         case Duckdbex.columns(result) do
           columns when is_list(columns) and length(columns) == length(plan.decoders) ->

@@ -4,6 +4,8 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Fixed: a call on a closed connection answers a `Selecto.Error` of the type
+  `:connection_error`. Before, it raised the driver's `ArgumentError`.
 - Breaking: a write or transaction that a fatal, internal or I/O error of DuckDB stops at
   `COMMIT` fails with `:transaction_outcome_unknown`, since it may have reached the log.
   Before, it was `:transaction_failed`. A conflict or a constraint at `COMMIT` is a refusal

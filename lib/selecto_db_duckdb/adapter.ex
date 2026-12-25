@@ -836,6 +836,9 @@ defmodule SelectoDBDuckDB.Adapter do
          :ok <- begin_transaction(resolved_connection, depth) do
       put_transaction_depth(resolved_connection, depth + 1)
       execute_transaction_fun(resolved_connection, fun, depth + 1, opts)
+    else
+      {:error, {:connection_unhealthy, %Selecto.Error{} = error}} -> {:error, error}
+      error -> error
     end
   end
 

@@ -5,10 +5,36 @@ defmodule SelectoDBDuckDB.Driver do
   # num_rows}}` with the driver's values, or `{:error, reason}`.
 
   def query(connection, sql, params) do
-    with {:ok, result_ref} <- Duckdbex.query(connection, sql, params) do
+    with {:ok, result_ref} <- open(connection, sql, params) do
       fetch(result_ref)
     end
   end
+
+  # The driver raises for a closed connection, as for an argument of a wrong kind.
+  def open(connection, sql, params) do
+    Duckdbex.query(connection, sql, params)
+  rescue
+    error in ArgumentError ->
+      if closed?(connection),
+        do: {:error, closed_error()},
+        else: reraise(error, __STACKTRACE__)
+  end
+
+  defp closed?(connection) do
+    {:ok, result_ref} = Duckdbex.query(connection, "SELECT 1", [])
+    :ok = Duckdbex.release(result_ref)
+    false
+  rescue
+    ArgumentError -> true
+  end
+
+  defp closed_error,
+    do:
+      Selecto.Error.connection_error("DuckDB connection is closed", %{
+        adapter: :duckdb,
+        category: :connection_error,
+        reason: :connection_closed
+      })
 
   defp fetch(result_ref) do
     columns_result = Duckdbex.columns(result_ref)
