@@ -4,6 +4,13 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Breaking: a write that a constraint of the database refuses fails with
+  `:native_constraint_violation`, with its `category` and, for NOT NULL, its `column`, as with
+  the other adapters, so an API can answer 422. Before, it was `:execution_failed`.
+- Fixed: two rows of one statement with the same key are a `:unique_violation`, and the values
+  in the message no longer count. Before, a value could change the category.
+- Changed: a statement that DuckDB does not implement, such as an outer join on a subquery, is
+  an unsupported feature, so an API can answer 501. Before, it was a failed query.
 - Security: tenants are compared exactly. Under `COLLATE NOCASE`, `NOACCENT` or such a
   `default_collation`, tenants `a` and `A` could read, change and delete each other's rows.
   Store and bind one spelling of a tenant id. Needs the matching `selecto`.

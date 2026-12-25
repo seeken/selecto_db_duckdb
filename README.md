@@ -324,6 +324,30 @@ their last bits. Three opt-in guards make them bit-reproducible:
 `require_bit_reproducible: true` refuses before running unless both the
 aggregates and the sample are guaranteed to repeat.
 
+## What DuckDB cannot do
+
+These are refused as an unsupported feature, and `selecto_api` answers 501:
+
+- a collection of related rows that has a limit, so also a query of `selecto_api` that selects
+  the fields of a to-many association as a list (`["lines.name"]`). An association aggregate,
+  such as the number of lines or their sum, works;
+- a filter on related rows inside an outer join, which a many-to-many association needs in an
+  aggregate. DuckDB has no outer join on a subquery. An inner join works;
+- any other statement that DuckDB answers with `Not implemented Error`.
+
+DuckDB refuses these too, but as a failed query (`selecto_api` answers 500):
+
+- grouping by an expression that has a value of the query in it, such as an association
+  aggregate with a tenant or a condition. The value has another placeholder in the `GROUP BY`
+  than in the select list, so the two differ for DuckDB, as they do for PostgreSQL;
+- ordering a grouped query by a field that is not grouped, as on most databases.
+
+Writes that need the rows of a relationship locked or counted are refused with
+`:write_capability_missing`, and `selecto_api` answers 422.
+
+DuckDB checks a foreign key as soon as a row changes. An update of a key column of a row that
+others refer to can fail with a `:foreign_key_violation`, though the reference stays valid.
+
 ## Governed writes
 
 Applications write through `SelectoUpdato`, which validates every command,

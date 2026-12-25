@@ -105,9 +105,10 @@ defmodule SelectoDBDuckDB.DecimalRound3Test do
       before = rows(c, "SELECT id, CAST(v AS VARCHAR) FROM d")
       assert {:ok, _} = WriteCompiler.compile(command(branch, nil), [])
 
-      assert {:error, %Error{type: :execution_failed}} =
+      assert {:error, %Error{type: :native_constraint_violation, details: details}} =
                Adapter.execute_write_unsafe(c, command(branch, nil), [])
 
+      assert %{category: :not_null_violation, column: "d.v"} = details
       assert rows(c, "SELECT id, CAST(v AS VARCHAR) FROM d") == before
     end
   end

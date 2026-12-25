@@ -314,7 +314,11 @@ defmodule SelectoDBDuckDB.WriteAdapterTest do
     duplicate = insert_command("duplicate", "Second")
     {:ok, batch} = Batch.new([first, duplicate])
 
-    assert {:error, %Error{type: :execution_failed}} = Write.execute_unsafe(selecto, batch)
+    assert {:error, %Error{type: :native_constraint_violation, details: details}} =
+             Write.execute_unsafe(selecto, batch)
+
+    assert %{category: :unique_violation, column: nil} = details
+    refute inspect(details) =~ "duplicate"
     assert rows!(connection, "SELECT COUNT(*) FROM items") == [[0]]
   end
 

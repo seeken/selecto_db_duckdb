@@ -65,6 +65,16 @@ defmodule SelectoDBDuckDB.Adapter do
   @impl true
   def normalize_error(%Selecto.Error{} = error), do: Selecto.Error.normalize(error)
 
+  # A statement that DuckDB itself does not implement is no failure of the query:
+  # an API answers 501. Its message names no part of the domain, but stays here.
+  def normalize_error("Not implemented Error:" <> _message) do
+    Selecto.Error.validation_error("DuckDB does not support this statement", %{
+      adapter: :duckdb,
+      reason: :unsupported_feature,
+      unsupported_feature: :statement
+    })
+  end
+
   # DuckDB messages quote key values, names and SQL text. Only a stable
   # category leaves the read path.
   def normalize_error(reason) when is_binary(reason) do
@@ -76,17 +86,26 @@ defmodule SelectoDBDuckDB.Adapter do
 
   def normalize_error(reason), do: Selecto.Error.from_reason(reason)
 
-  defp duckdb_error_category("Constraint Error" <> _ = message) do
-    cond do
-      message =~ "Duplicate key" -> :unique_violation
-      message =~ "NOT NULL constraint" -> :not_null_violation
-      message =~ ~r/foreign key/i -> :foreign_key_violation
-      message =~ "CHECK constraint" -> :check_violation
-      true -> :database_error
+  # Only how the message starts counts: later parts quote stored and sent values.
+  defp duckdb_error_category("Constraint Error: " <> message) do
+    case message do
+      "Duplicate key " <> _ -> :unique_violation
+      "PRIMARY KEY or UNIQUE constraint violation" <> _ -> :unique_violation
+      "NOT NULL constraint failed" <> _ -> :not_null_violation
+      "Violates foreign key constraint" <> _ -> :foreign_key_violation
+      "CHECK constraint failed" <> _ -> :check_violation
+      _other -> :database_error
     end
   end
 
   defp duckdb_error_category(_message), do: :database_error
+
+  # Names of the schema only: "NOT NULL constraint failed: items.name". The other
+  # messages quote values.
+  defp constraint_column("Constraint Error: NOT NULL constraint failed: " <> column),
+    do: column
+
+  defp constraint_column(_message), do: nil
 
   @impl true
   def connect(connection) when is_reference(connection), do: {:ok, connection}
@@ -715,9 +734,23 @@ defmodule SelectoDBDuckDB.Adapter do
   end
 
   defp write_error(type, reason) when is_binary(reason) do
-    Error.new(type, "DuckDB write failed",
-      details: %{adapter: :duckdb, category: duckdb_error_category(reason)}
-    )
+    case duckdb_error_category(reason) do
+      :database_error ->
+        Error.new(type, "DuckDB write failed",
+          details: %{adapter: :duckdb, category: :database_error}
+        )
+
+      category ->
+        Error.new(:native_constraint_violation, "DuckDB constraint rejected write",
+          details: %{
+            adapter: :duckdb,
+            write_stage: type,
+            category: category,
+            column: constraint_column(reason),
+            recoverable?: true
+          }
+        )
+    end
   end
 
   defp write_error(type, reason),
