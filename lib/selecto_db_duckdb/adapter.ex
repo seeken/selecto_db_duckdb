@@ -260,7 +260,8 @@ defmodule SelectoDBDuckDB.Adapter do
       :approx_quantile,
       :histogram,
       :parquet,
-      :csv
+      :csv,
+      :exact_tenant_compare
     ]
   end
 

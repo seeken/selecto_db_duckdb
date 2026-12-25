@@ -4,6 +4,9 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Security: tenants are compared exactly. Under `COLLATE NOCASE`, `NOACCENT` or such a
+  `default_collation`, tenants `a` and `A` could read, change and delete each other's rows.
+  Store and bind one spelling of a tenant id. Needs the matching `selecto`.
 - Breaking: an update that only the guard of a reference keeps from its rows is a
   `:cardinality_mismatch`, whatever count was expected. Before, it was a success with no rows
   if none was expected. Needs the matching `selecto`.

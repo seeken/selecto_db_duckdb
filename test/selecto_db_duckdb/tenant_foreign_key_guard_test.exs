@@ -41,21 +41,27 @@ defmodule SelectoDBDuckDB.TenantForeignKeyGuardTest do
   end
 
   test "a tenant guard binds the referenced row's tenant behind an alias" do
-    assert {:ok, %Preview{statements: [%{text: insert_sql, params: [7, 80, "t", 80, 7]}]}} =
+    assert {:ok, %Preview{statements: [%{text: insert_sql, params: [7, 80, "t", 80, 7, 7]}]}} =
              Adapter.preview_write(:unused, insert!(80), [])
 
     assert insert_sql =~
              ~s|WHERE EXISTS (SELECT 1 FROM "projects" AS "selecto_fk_parent" | <>
                ~s|WHERE "selecto_fk_parent"."id" = (SELECT CAST($4 AS INTEGER)) | <>
-               ~s|AND "selecto_fk_parent"."tenant_id" = $5)|
+               ~s|AND ("selecto_fk_parent"."tenant_id" = $5 AND ((regexp_matches(typeof(|
 
-    assert {:ok, %Preview{statements: [%{text: update_sql, params: [80, "t", 1, 7, 80, 7]}]}} =
+    assert insert_sql =~
+             ~s|CASE WHEN FALSE THEN "selecto_fk_parent"."tenant_id" ELSE $6 END|
+
+    assert {:ok, %Preview{statements: [%{text: update_sql, params: [80, "t", 1, 7, 80, 7, 7]}]}} =
              Adapter.preview_write(:unused, update!(80), [])
 
     assert update_sql =~
              ~s|AND EXISTS (SELECT 1 FROM "projects" AS "selecto_fk_parent" | <>
                ~s|WHERE "selecto_fk_parent"."id" = (SELECT CAST($5 AS INTEGER)) | <>
-               ~s|AND "selecto_fk_parent"."tenant_id" = $6)|
+               ~s|AND ("selecto_fk_parent"."tenant_id" = $6 AND ((regexp_matches(typeof(|
+
+    assert update_sql =~
+             ~s|CASE WHEN FALSE THEN "selecto_fk_parent"."tenant_id" ELSE $7 END|
   end
 
   test "a guard naming a tenant field without a usable tenant value fails closed" do

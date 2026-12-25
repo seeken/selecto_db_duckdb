@@ -1,6 +1,7 @@
 defmodule SelectoDBDuckDB.WriteCompiler do
   @moduledoc false
 
+  alias Selecto.Builder.ExactCompare
   alias Selecto.SQL.TypedParam
   alias Selecto.Write.{AssociationRows, Batch, Command, Error, Preview, ReferenceGuards}
   alias SelectoDBDuckDB.WriteValue
@@ -83,10 +84,9 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
   @doc false
   # The tenant column of a referenced row, held to the tenants of a guard.
-  def guard_tenant(%{tenant_value: tenant}, column, offset) do
-    tenants = List.wrap(tenant)
-    {:ok, text} = tenant_equalities(column, tenants, offset)
-    {text, tenants}
+  def guard_tenant(guard, column, offset) do
+    {:ok, text, params} = tenant_equalities(column, guard, offset)
+    {text, params}
   end
 
   defp compile_insert(command, opts) do
@@ -136,10 +136,28 @@ defmodule SelectoDBDuckDB.WriteCompiler do
            "INSERT INTO #{quote_relation(command.relation)} (#{Enum.join(columns, ", ")}) " <>
              values_clause <>
              " ON CONFLICT (#{conflict_target}) #{compile_conflict_action(update_assignments)}" <>
+             if(update_assignments == [], do: "", else: conflict_condition(command, opts)) <>
              returning,
          params: params ++ guards.params
        }}
     end
+  end
+
+  # A unique index finds "a" for "A" under COLLATE NOCASE. That row is another tenant's:
+  # it is updated only if its tenant is exactly the new one.
+  defp conflict_condition(command, opts) do
+    table = command.relation |> to_string() |> String.split(".") |> List.last()
+
+    exact =
+      for field <- List.wrap(command.metadata[:conflict_target]), exact_field?(field, opts) do
+        column = quote_identifier(field)
+
+        "#{quote_identifier(table)}.#{column}"
+        |> ExactCompare.same_bytes("EXCLUDED.#{column}", :duckdb)
+        |> IO.iodata_to_binary()
+      end
+
+    if exact == [], do: "", else: " WHERE " <> Enum.join(exact, " AND ")
   end
 
   defp compile_update(%Command{predicate: nil}, _opts),
@@ -182,6 +200,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     do: {:error, Error.new(:missing_predicate, "delete requires a portable predicate")}
 
   defp compile_delete(command, opts) do
+    opts = with_field_types(opts, command.metadata)
+
     with {:ok, predicate} <- compile_predicate(command.predicate, opts, 0),
          {:ok, returning} <- compile_returning(command.returning) do
       {:ok,
@@ -194,22 +214,91 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   end
 
   @doc false
-  def compile_predicate(predicate, opts \\ [], offset \\ 0)
+  # The caller's own conditions (`metadata.caller_predicates`) keep the column's
+  # collation, as in a read, beside the host's on the same column.
+  def compile_predicate(predicate, opts \\ [], offset \\ 0) do
+    opts =
+      if predicate in Keyword.get(opts, :caller_predicates, []),
+        do: Keyword.put(opts, :exact_fields, []),
+        else: opts
 
-  def compile_predicate({:and, predicates}, opts, offset) when is_list(predicates),
+    compile_condition(predicate, opts, offset)
+  end
+
+  @doc false
+  # The options for the predicate of a command. Tenant and site columns compare by their
+  # bytes in it (Selecto.Builder.ExactCompare).
+  def predicate_opts(%{metadata: metadata}, opts) do
+    opts
+    |> Keyword.put(:exact_fields, ExactCompare.write_fields(metadata))
+    |> Keyword.put(:caller_predicates, Map.get(metadata, :caller_predicates, []))
+  end
+
+  # The rows of an equality or a list that also have the bytes of one of the values. The
+  # values are bound again: DuckDB cannot use one parameter both as an ENUM and as text.
+  defp with_same_bytes(compiled, column, values, opts, next) do
+    values
+    |> Enum.reduce_while({:ok, [], [], next}, fn value, {:ok, texts, params, next} ->
+      case compile_value(value, opts, next) do
+        {:ok, value} ->
+          same = same_bytes(column, value.text)
+
+          {:cont, {:ok, [same | texts], params ++ value.params, next + length(value.params)}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, texts, params, _next} ->
+        {:ok,
+         %{
+           text: "(#{compiled.text} AND #{texts |> Enum.reverse() |> any_of()})",
+           params: compiled.params ++ params
+         }}
+
+      error ->
+        error
+    end
+  end
+
+  # The CASE gives the value the type of the column, as beside it in the equality. Cast to
+  # text alone, it would have to be bound as text, which the driver refuses for a number.
+  defp same_bytes(column, value) do
+    column
+    |> ExactCompare.same_bytes("CASE WHEN FALSE THEN #{column} ELSE #{value} END", :duckdb)
+    |> IO.iodata_to_binary()
+  end
+
+  defp exact_field?(field, opts), do: to_string(field) in Keyword.get(opts, :exact_fields, [])
+
+  # Whether an equality or a list compares the bytes of the column, != with `negated?`: only
+  # where a match admits a row. A limit of the host may only get narrower.
+  defp exact_condition?(field, opts, negated? \\ false),
+    do: Keyword.get(opts, :negated, false) == negated? and exact_field?(field, opts)
+
+  defp exact_value_field?({:field, field}, opts, negated?),
+    do: exact_condition?(field, opts, negated?)
+
+  defp exact_value_field?(_value, _opts, _negated?), do: false
+
+  defp compile_condition({:and, predicates}, opts, offset) when is_list(predicates),
     do: compile_predicate_list(predicates, " AND ", opts, offset)
 
-  def compile_predicate({:or, predicates}, opts, offset) when is_list(predicates),
+  defp compile_condition({:or, predicates}, opts, offset) when is_list(predicates),
     do: compile_predicate_list(predicates, " OR ", opts, offset)
 
-  def compile_predicate({:not, predicate}, opts, offset) do
+  defp compile_condition({:not, predicate}, opts, offset) do
+    # Under a negation the exact form of = and IN would admit rows, not refuse them.
+    opts = Keyword.update(opts, :negated, true, &not/1)
+
     with {:ok, compiled} <- compile_predicate(predicate, opts, offset) do
       {:ok, %{text: "NOT (#{compiled.text})", params: compiled.params}}
     end
   end
 
-  def compile_predicate({:in, {:field, field}, values}, opts, offset)
-      when is_list(values) and values != [] do
+  defp compile_condition({:in, {:field, field}, values}, opts, offset)
+       when is_list(values) and values != [] do
     opts = with_known_zone(opts, values)
 
     values
@@ -225,32 +314,48 @@ defmodule SelectoDBDuckDB.WriteCompiler do
       end
     end)
     |> case do
-      {:ok, texts, params, _next} ->
-        {:ok,
-         %{
-           text: "#{quote_field(field, opts)} IN (#{texts |> Enum.reverse() |> Enum.join(", ")})",
-           params: params
-         }}
+      {:ok, texts, params, next} ->
+        column = quote_field(field, opts)
+
+        compiled = %{
+          text: "#{column} IN (#{texts |> Enum.reverse() |> Enum.join(", ")})",
+          params: params
+        }
+
+        if exact_condition?(field, opts),
+          do: with_same_bytes(compiled, column, values, opts, next),
+          else: {:ok, compiled}
 
       error ->
         error
     end
   end
 
-  def compile_predicate({operator, {:field, field}, value}, opts, offset)
-      when operator in [:eq, :neq, :gt, :gte, :lt, :lte] do
-    with {:ok, compiled} <- compile_value(value, opts, offset) do
-      operator_text = %{eq: "=", neq: "!=", gt: ">", gte: ">=", lt: "<", lte: "<="}[operator]
+  defp compile_condition({operator, {:field, field}, value}, opts, offset)
+       when operator in [:eq, :neq, :gt, :gte, :lt, :lte] do
+    column = quote_field(field, opts)
 
-      {:ok,
-       %{
-         text: "#{quote_field(field, opts)} #{operator_text} #{compiled.text}",
-         params: compiled.params
-       }}
+    exact? =
+      operator in [:eq, :neq] and
+        (exact_condition?(field, opts, operator == :neq) or
+           exact_value_field?(value, opts, operator == :neq))
+
+    with {:ok, compiled} <- compile_value(value, opts, offset) do
+      if exact? do
+        equal = %{compiled | text: "#{column} = #{compiled.text}"}
+        next = offset + length(compiled.params)
+
+        with {:ok, exact} <- with_same_bytes(equal, column, [value], opts, next),
+             do:
+               {:ok, if(operator == :eq, do: exact, else: %{exact | text: "NOT " <> exact.text})}
+      else
+        operator_text = %{eq: "=", neq: "!=", gt: ">", gte: ">=", lt: "<", lte: "<="}[operator]
+        {:ok, %{compiled | text: "#{column} #{operator_text} #{compiled.text}"}}
+      end
     end
   end
 
-  def compile_predicate({:associated, association}, opts, offset) do
+  defp compile_condition({:associated, association}, opts, offset) do
     AssociationRows.condition(
       association,
       SelectoDBDuckDB.Adapter,
@@ -260,13 +365,13 @@ defmodule SelectoDBDuckDB.WriteCompiler do
     )
   end
 
-  def compile_predicate({:is_null, {:field, field}}, opts, _offset),
+  defp compile_condition({:is_null, {:field, field}}, opts, _offset),
     do: {:ok, %{text: "#{quote_field(field, opts)} IS NULL", params: []}}
 
-  def compile_predicate({:not_null, {:field, field}}, opts, _offset),
+  defp compile_condition({:not_null, {:field, field}}, opts, _offset),
     do: {:ok, %{text: "#{quote_field(field, opts)} IS NOT NULL", params: []}}
 
-  def compile_predicate(predicate, _opts, _offset) do
+  defp compile_condition(predicate, _opts, _offset) do
     {:error,
      Error.new(:invalid_predicate, "unsupported portable DuckDB predicate",
        details: %{predicate: predicate}
@@ -722,7 +827,7 @@ defmodule SelectoDBDuckDB.WriteCompiler do
         {:ok, nil}
 
       {{:ok, tenant_field}, tenant_value} when not is_nil(tenant_value) ->
-        if valid_ref?(tenant_field), do: {:ok, {tenant_field, tenant_value}}, else: :error
+        if valid_ref?(tenant_field), do: {:ok, {tenant_field, guard}}, else: :error
 
       _invalid ->
         :error
@@ -741,14 +846,13 @@ defmodule SelectoDBDuckDB.WriteCompiler do
          target_field,
          comparison,
          value,
-         {tenant_field, tenant},
+         {tenant_field, guard},
          offset
        ) do
     alias_name = quote_identifier("selecto_fk_parent")
     tenant_column = "#{alias_name}.#{quote_identifier(tenant_field)}"
-    tenants = List.wrap(tenant)
 
-    with {:ok, scope} <- tenant_equalities(tenant_column, tenants, offset + 1) do
+    with {:ok, scope, tenants} <- tenant_equalities(tenant_column, guard, offset + 1) do
       {:ok,
        guard_exists(
          presence,
@@ -774,20 +878,37 @@ defmodule SelectoDBDuckDB.WriteCompiler do
   defp guard_exists(:optional, from, key, scope),
     do: "NOT EXISTS (#{from} WHERE #{key} AND NOT COALESCE(#{scope}, FALSE))"
 
-  defp tenant_equalities(column, tenants, offset) do
-    tenants
-    |> Enum.with_index(offset)
+  defp tenant_equalities(column, %{tenant_value: tenant} = guard, offset) do
+    exact? = Map.get(guard, :tenant_exact, true) in [true, :server]
+
+    # The second value of an exact comparison is bound after the first (with_same_bytes/5).
+    width = if exact?, do: 2, else: 1
+
+    tenant
+    |> List.wrap()
+    |> Enum.with_index(&{&1, offset + &2 * width})
     |> Enum.reduce_while({:ok, []}, fn {tenant, index}, {:ok, texts} ->
-      case parameter(tenant, index) do
-        {:ok, parameter} -> {:cont, {:ok, ["#{column} = #{parameter.text}" | texts]}}
+      with {:ok, value} <- parameter(tenant, index),
+           {:ok, again} <- parameter(tenant, index + 1) do
+        {:cont, {:ok, [equality(column, value.text, again.text, exact?) | texts]}}
+      else
         {:error, _error} = error -> {:halt, error}
       end
     end)
     |> case do
-      {:ok, texts} -> {:ok, texts |> Enum.reverse() |> any_of()}
-      error -> error
+      {:ok, texts} ->
+        tenants = tenant |> List.wrap() |> Enum.flat_map(&List.duplicate(&1, width))
+        {:ok, texts |> Enum.reverse() |> any_of(), tenants}
+
+      error ->
+        error
     end
   end
+
+  defp equality(column, value, again, true),
+    do: "(#{column} = #{value} AND #{same_bytes(column, again)})"
+
+  defp equality(column, value, _again, false), do: "#{column} = #{value}"
 
   defp any_of([text]), do: text
   defp any_of(texts), do: "(#{Enum.join(texts, " OR ")})"
@@ -899,7 +1020,8 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
   defp with_field_types(opts, metadata),
     do:
-      opts
+      %{metadata: metadata}
+      |> predicate_opts(opts)
       |> Keyword.put(:field_types, Map.get(metadata, :field_types, %{}))
       |> Keyword.put(:guards, Map.get(metadata, :foreign_key_guards, []))
       |> Keyword.put(
