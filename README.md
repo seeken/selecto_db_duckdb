@@ -62,6 +62,9 @@ selecto =
   generated-key graphs. DuckDB `MERGE` is not advertised because Duckdbex's
   prepared path cannot bind its parameters safely; graphs use one ordered
   transaction instead.
+- A `timeout:` cannot end a statement that DuckDB runs, as Duckdbex has no call for that. A
+  read that takes longer returns `:timeout_error`, but only when its statement has finished.
+  A statement of a write runs to its end, also the one that asks for the columns first.
 
 ## First query downloads DuckDB extensions
 
