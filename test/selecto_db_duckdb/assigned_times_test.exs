@@ -229,7 +229,6 @@ defmodule SelectoDBDuckDB.AssignedTimesTest do
       schemas: %{},
       joins: %{},
       writes: %{
-        enabled: true,
         operations: %{
           insert: %{enabled: true},
           update: %{enabled: true},
