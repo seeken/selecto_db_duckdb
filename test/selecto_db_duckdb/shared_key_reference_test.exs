@@ -35,11 +35,11 @@ defmodule SelectoDBDuckDB.SharedKeyReferenceTest do
     bind = &Selecto.with_tenant(&1, %{tenant_id: 7, tenant_field: "tenant_id"})
 
     for {limit, engine, allowed} <- [
-          {:none, & &1, [1, 2, 3, 5]},
+          {:none, & &1, [1, 5]},
           {:bound, bind, [1, 5]},
           {:host_filter, &Tenant.host_filter(&1, @seven), [1, 5]},
           {:required, &Tenant.require_tenant_filter(&1, @seven), [1, 5]},
-          {:several, &Tenant.host_filter(&1, {"tenant_id", {:in, [7, 9]}}), [1, 3, 5]}
+          {:several, &Tenant.host_filter(&1, {"tenant_id", {:in, [7, 9]}}), [1, 5]}
         ],
         write <- @writes,
         limit == :bound or write != :upsert,
@@ -77,6 +77,51 @@ defmodule SelectoDBDuckDB.SharedKeyReferenceTest do
       engine = domain |> Selecto.configure!(db, adapter: Adapter) |> Selecto.with_tenant(7)
       assert {authored, elem(write(:insert, profile, engine, domain), 0)} == {authored, expected}
       sql(db, "DELETE FROM profiles")
+    end
+  end
+
+  # Without a tenant, a user of the same key may be another tenant's.
+  test "a table with the same key says whose its rows are", %{db: db} do
+    silent = update_in(profiles(), [:schemas, :users], &Map.delete(&1, :tenant_field))
+    owned = put_in(silent, [:source, :associations, :user, :ownership], :owned)
+    relationship = &%{user: %{ownership: &1, cardinality: :one}}
+
+    shared =
+      put_in(silent, [:writes, :constraints], %{
+        foreign_keys: %{
+          id: %{
+            source: :input,
+            references: %{relation: "users", field: "id", tenant_field: false}
+          }
+        }
+      })
+
+    for {domain, expected} <- [
+          {silent, :invalid_domain},
+          {put_in(silent, [:writes, :relationships], relationship.(:shared_reference)),
+           :invalid_domain},
+          {owned, :ok},
+          {put_in(silent, [:writes, :relationships], relationship.(:owned)), :ok},
+          {shared, :ok}
+        ],
+        limit <- [
+          & &1,
+          &Selecto.with_tenant(&1, 7),
+          &Tenant.host_filter(&1, {"tenant_id", {:in, [7, 8]}})
+        ] do
+      sql(db, "DELETE FROM profiles")
+      engine = domain |> Selecto.configure!(db, adapter: Adapter) |> limit.()
+      profile = %{"id" => 2, "tenant_id" => 7, "bio" => "new"}
+
+      case write(:insert, profile, engine, domain) do
+        {:ok, _result} ->
+          assert expected == :ok
+
+        {:error, error} ->
+          assert error.type == expected, inspect(error)
+          assert error.message =~ ~s("ownership": "owned")
+          assert error.message =~ ~s("tenant_field": false)
+      end
     end
   end
 

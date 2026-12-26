@@ -364,6 +364,7 @@ defmodule SelectoDBDuckDB.Adapter do
       write_graph: true,
       prepared_candidate_state: false,
       reference_conditions: SelectoDBDuckDB.ReferenceCheck.kinds(),
+      stored_tenants: true,
       dialect: :duckdb,
       server_version: version,
       merge: false,

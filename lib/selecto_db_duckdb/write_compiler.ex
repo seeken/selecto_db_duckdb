@@ -3,7 +3,17 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
   alias Selecto.Builder.ExactCompare
   alias Selecto.SQL.TypedParam
-  alias Selecto.Write.{AssociationRows, Batch, Command, Error, Preview, ReferenceGuards}
+
+  alias Selecto.Write.{
+    AssociationRows,
+    Batch,
+    Command,
+    Error,
+    Preview,
+    ReferenceConditions,
+    ReferenceGuards
+  }
+
   alias SelectoDBDuckDB.WriteValue
 
   @spec preview(Command.t() | Batch.t(), keyword()) ::
@@ -150,14 +160,33 @@ defmodule SelectoDBDuckDB.WriteCompiler do
 
     exact =
       for field <- List.wrap(command.metadata[:conflict_target]), exact_field?(field, opts) do
-        column = quote_identifier(field)
-
-        "#{quote_identifier(table)}.#{column}"
-        |> ExactCompare.same_bytes("EXCLUDED.#{column}", :duckdb)
-        |> IO.iodata_to_binary()
+        same_tenant("#{quote_identifier(table)}", field, true)
       end
 
+    # The row that an upsert finds keeps its tenant.
+    exact =
+      exact ++
+        for field <- Map.get(command.metadata, :stored_tenants, []) do
+          if ReferenceConditions.no_tenant?(command, field),
+            do: "#{quote_identifier(table)}.#{quote_identifier(field)} IS NULL",
+            else: same_tenant("#{quote_identifier(table)}", field, exact_field?(field, opts))
+        end
+
     if exact == [], do: "", else: " WHERE " <> Enum.join(exact, " AND ")
+  end
+
+  defp same_tenant(table, field, exact?) do
+    column = quote_identifier(field)
+
+    equal = "#{table}.#{column} = EXCLUDED.#{column}"
+
+    # same_bytes/3 is true for a type without a collation, such as UUID: it stands beside `=`.
+    if exact? do
+      bytes = ExactCompare.same_bytes("#{table}.#{column}", "EXCLUDED.#{column}", :duckdb)
+      IO.iodata_to_binary(["(", equal, " AND ", bytes, ")"])
+    else
+      equal
+    end
   end
 
   defp compile_update(%Command{predicate: nil}, _opts),

@@ -13,6 +13,16 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
   in the message no longer count. Before, a value could change the category.
 - Changed: a statement that DuckDB does not implement, such as an outer join on a subquery, is
   an unsupported feature, so an API can answer 501. Before, it was a failed query.
+- Security: an upsert that writes the tenant column, or has it in its conflict target, changes the
+  row that it finds only if that row has the same tenant already, compared byte by byte.
+  Otherwise it is a `:cardinality_mismatch`. The adapter
+  reports this as `stored_tenants`. Needs the matching `selecto`.
+- Security: the check of a reference after a write finds the written row by its primary key and
+  compares text byte by byte. Before, a row that differs only in the case of its tenant could
+  stand in for it.
+- Security: for a host with several tenants, or without a limit, an insert, update or upsert
+  checks that a referenced row has the tenant of the row that refers to it. Needs the matching
+  `selecto`.
 - Security: tenants are compared exactly. Under `COLLATE NOCASE`, `NOACCENT` or such a
   `default_collation`, tenants `a` and `A` could read, change and delete each other's rows.
   Store and bind one spelling of a tenant id. Needs the matching `selecto`.

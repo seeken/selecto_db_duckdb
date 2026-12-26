@@ -3,9 +3,9 @@ defmodule SelectoDBDuckDB.ReferenceCheck do
 
   # The checks of `metadata.reference_conditions` (Selecto.Write.ReferenceConditions).
   # DuckDB takes no subquery in RETURNING or in DO UPDATE, so the statement returns the
-  # columns that the checks read, as text, and a second one in the same transaction
-  # looks for a stored row with these values that meets them. Rows with the same values
-  # give the same answer: the table needs no key.
+  # primary key and the columns that the checks read, as text, and a second one in the same
+  # transaction looks for the stored row with these values that meets them. The bytes of the
+  # text are compared: a collation may take the row of tenant ACME for that of acme.
   #
   # Whether an upsert inserts or updates is read before it. The transaction sees one
   # state of the database, and a row that another one adds in between fails the upsert.
@@ -19,14 +19,17 @@ defmodule SelectoDBDuckDB.ReferenceCheck do
     insert: :stored,
     insert: :parent,
     insert: :child,
+    insert: :tenant,
     insert: :hidden,
     update: :stored,
     update: :parent,
     update: :child,
+    update: :tenant,
     update: :hidden,
     upsert: :stored,
     upsert: :parent,
     upsert: :child,
+    upsert: :tenant,
     upsert: :hidden,
     upsert: :conflict
   ]
@@ -41,13 +44,18 @@ defmodule SelectoDBDuckDB.ReferenceCheck do
   def prepare(%Command{metadata: %{reference_conditions: _}} = command, execute, opts) do
     with {:ok, commands} <- commands(command, execute, opts) do
       case commands |> Enum.flat_map(&ReferenceConditions.columns/1) |> Enum.uniq() do
-        [] -> {:ok, nil}
-        columns -> {:ok, %{commands: commands, columns: columns}}
+        [] ->
+          {:ok, nil}
+
+        columns ->
+          {:ok, %{commands: commands, columns: Enum.uniq(written_key(command) ++ columns)}}
       end
     end
   end
 
   def prepare(_command, _execute, _opts), do: {:ok, nil}
+
+  defp written_key(command), do: Map.get(command.metadata, :written_key, [])
 
   defp commands(%Command{operation: :upsert} = command, execute, opts) do
     update = ReferenceConditions.update_part(command)
@@ -125,8 +133,8 @@ defmodule SelectoDBDuckDB.ReferenceCheck do
       columns
       |> Enum.with_index(1)
       |> Enum.map(fn {column, index} ->
-        "CAST(#{table}.#{quote_id(column)} AS VARCHAR) IS NOT DISTINCT FROM " <>
-          "#{@alias}written.#{@alias}#{index}"
+        "encode(CAST(#{table}.#{quote_id(column)} AS VARCHAR)) IS NOT DISTINCT FROM " <>
+          "encode(#{@alias}written.#{@alias}#{index})"
       end)
 
     {checks, params} =
