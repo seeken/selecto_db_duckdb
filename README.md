@@ -335,12 +335,8 @@ These are refused as an unsupported feature, and `selecto_api` answers 501:
   aggregate. DuckDB has no outer join on a subquery. An inner join works;
 - any other statement that DuckDB answers with `Not implemented Error`.
 
-DuckDB refuses these too, but as a failed query (`selecto_api` answers 500):
-
-- grouping by an expression that has a value of the query in it, such as an association
-  aggregate with a tenant or a condition. The value has another placeholder in the `GROUP BY`
-  than in the select list, so the two differ for DuckDB, as they do for PostgreSQL;
-- ordering a grouped query by a field that is not grouped, as on most databases.
+DuckDB also refuses to order a grouped query by a field that is not grouped, as most databases
+do. That is a failed query, and `selecto_api` answers 500.
 
 Writes that need the rows of a relationship locked or counted are refused with
 `:write_capability_missing`, and `selecto_api` answers 422.
