@@ -4,6 +4,8 @@ All notable changes to `selecto_db_duckdb` will be documented in this file.
 
 ## Unreleased
 
+- Added: writes to a domain whose tables state `required_filters` of their own check that a new
+  reference names no hidden row (the `:hidden` checks of `metadata.reference_conditions`).
 - Breaking: a write that a constraint of the database refuses fails with
   `:native_constraint_violation`, with its `category` and, for NOT NULL, its `column`, as with
   the other adapters, so an API can answer 422. Before, it was `:execution_failed`.
